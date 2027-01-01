@@ -177,13 +177,6 @@ public final class PreviewPanelController {
             }
 
         case .text:
-            // Show scrollable full-height text preview for rich text or longer text entries.
-            let shouldPreview = item.hasRichFormatting || item.textLength > 40 || item.title.count > 40
-            guard shouldPreview else {
-                hideAndRelease()
-                return
-            }
-
             imageView.image = nil
             imageView.isHidden = true
             textScrollView.isHidden = false
@@ -199,11 +192,13 @@ public final class PreviewPanelController {
             } else {
                 formatTag = ""
             }
-            metaLabel.stringValue = "\(formatTag)\(item.textLength) 字符 · \(Self.relativeTimeString(from: item.lastUsedAt)) · 可滚轮浏览全文"
+            let relativeTime = Self.relativeTimeString(from: item.lastUsedAt)
+            metaLabel.stringValue = "\(formatTag)\(item.textLength) 字符 · \(relativeTime)"
 
             let expectedID = item.id
             if let inlineText = item.textContent {
                 applyPreviewText(inlineText)
+                metaLabel.stringValue = "\(formatTag)\(inlineText.count) 字符 · \(relativeTime)"
                 panel.orderFront(nil)
             } else {
                 textView.string = ""
@@ -215,8 +210,7 @@ public final class PreviewPanelController {
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.currentItemID == expectedID, self.panel.isVisible else { return }
                         self.applyPreviewText(fullText)
-                        let charCount = fullText.count
-                        self.metaLabel.stringValue = "\(formatTag)\(charCount) 字符 · \(Self.relativeTimeString(from: item.lastUsedAt)) · 可滚轮浏览全文"
+                        self.metaLabel.stringValue = "\(formatTag)\(fullText.count) 字符 · \(relativeTime)"
                     }
                 }
             }

@@ -61,10 +61,21 @@ public final class ClipboardMonitor {
         lastChangeCount = changeCount
     }
 
+    /// Call before destructive history clear so any unpolled pasteboard change from before the clear
+    /// will not reappear on the next 0.4s poll tick.
+    public func skipCurrentPasteboardChangeCount() {
+        let current = NSPasteboard.general.changeCount
+        lastChangeCount = current
+        if expectedInternalChangeCount == current {
+            expectedInternalChangeCount = nil
+        }
+    }
+
     private func pollPasteboard() {
         let pasteboard = NSPasteboard.general
         let currentCount = pasteboard.changeCount
         guard currentCount != lastChangeCount else { return }
+        let previousCount = lastChangeCount
         lastChangeCount = currentCount
 
         if let expected = expectedInternalChangeCount, expected == currentCount {
@@ -89,6 +100,10 @@ public final class ClipboardMonitor {
             forClasses: [NSURL.self],
             options: [.urlReadingFileURLsOnly: true]
         ) as? [URL], !fileURLs.isEmpty {
+            guard pasteboard.changeCount == currentCount else {
+                lastChangeCount = previousCount
+                return
+            }
             let ephemeralImages = fileURLs.filter { Self.isEphemeralImageFileURL($0) }
             if !ephemeralImages.isEmpty && ephemeralImages.count == fileURLs.count {
                 if settings.saveImages {
@@ -111,6 +126,10 @@ public final class ClipboardMonitor {
         ) {
             for imageType in Self.preferredImagePasteboardTypes where typeSet.contains(imageType) {
                 if let imageData = pasteboard.data(forType: imageType), !imageData.isEmpty {
+                    guard pasteboard.changeCount == currentCount else {
+                        lastChangeCount = previousCount
+                        return
+                    }
                     captureImage(rawData: imageData)
                     return
                 }
@@ -122,6 +141,10 @@ public final class ClipboardMonitor {
         // never bloats SQLite or RAM (normal system Cmd+C / Cmd+V is unaffected).
         let htmlData = typeSet.contains(.html) ? pasteboard.data(forType: .html) : nil
         let rawRTF = typeSet.contains(.rtf) ? pasteboard.data(forType: .rtf) : nil
+        guard pasteboard.changeCount == currentCount else {
+            lastChangeCount = previousCount
+            return
+        }
         captureRichOrPlainText(rawText: rawText, htmlData: htmlData, rtfData: rawRTF)
     }
 
@@ -189,10 +212,13 @@ public final class ClipboardMonitor {
 
         if let htmlContent {
             let extracted = extractPlainText(fromHTML: htmlContent)
-            guard hasNonWhitespaceContent(extracted), extracted.utf8.count <= maxPlainTextBytes else { return nil }
-            let title = makeTitle(from: extracted)
-            guard !title.isEmpty else { return nil }
-            return (extracted, htmlContent, boundedRTF, title)
+            if hasNonWhitespaceContent(extracted) {
+                guard extracted.utf8.count <= maxPlainTextBytes else { return nil }
+                let title = makeTitle(from: extracted)
+                if !title.isEmpty {
+                    return (extracted, htmlContent, boundedRTF, title)
+                }
+            }
         }
 
         if let boundedRTF, let extracted = extractPlainText(fromRTF: boundedRTF) {

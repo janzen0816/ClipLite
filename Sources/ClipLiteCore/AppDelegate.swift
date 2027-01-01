@@ -80,6 +80,7 @@ public final class ClipLiteAppDelegate: NSObject, NSApplicationDelegate {
 
         popupController.onBeforeDestructiveClear = { [weak self] in
             self?.monitor.drainCaptureQueueSync()
+            self?.monitor.skipCurrentPasteboardChangeCount()
         }
 
         popupController.onPasteFailed = { [weak self] item in
@@ -158,6 +159,7 @@ public final class ClipLiteAppDelegate: NSObject, NSApplicationDelegate {
 
         preferencesController.onBeforeDestructiveClear = { [weak self] in
             self?.monitor.drainCaptureQueueSync()
+            self?.monitor.skipCurrentPasteboardChangeCount()
         }
 
         preferencesController.onHistoryPruned = { [weak self] in
@@ -340,6 +342,7 @@ public final class ClipLiteAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func menuClearUnpinned() {
         monitor.drainCaptureQueueSync()
+        monitor.skipCurrentPasteboardChangeCount()
         let deleted = historyStore.clearUnpinned()
         for media in deleted {
             imageStore.deleteFiles(imageFilename: media.imageFilename, thumbnailFilename: media.thumbnailFilename)

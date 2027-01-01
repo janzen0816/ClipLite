@@ -341,6 +341,7 @@ private final class FilterPillButton: NSButton {
     let filter: HistoryFilter
     var onHoverEntered: ((HistoryFilter) -> Void)?
     var onHoverExited: ((HistoryFilter) -> Void)?
+    var onMouseDown: ((FilterPillButton, NSEvent) -> Void)?
     private var isHovered = false
     private var trackingRef: NSTrackingArea?
 
@@ -348,25 +349,29 @@ private final class FilterPillButton: NSButton {
         didSet { updateStyle() }
     }
 
-    func resetHoverState() {
-        guard isHovered else { return }
-        isHovered = false
-        updateStyle()
+    var isDraggingPill: Bool = false {
+        didSet { updateStyle() }
     }
 
-    init(filter: HistoryFilter, target: AnyObject?, action: Selector) {
+    func resetHoverState() {
+        let needsUpdate = isHovered || isDraggingPill
+        isHovered = false
+        isDraggingPill = false
+        if needsUpdate {
+            updateStyle()
+        }
+    }
+
+    init(filter: HistoryFilter) {
         self.filter = filter
         super.init(frame: .zero)
         self.title = filter.title
-        self.target = target
-        self.action = action
         self.isBordered = false
         self.bezelStyle = .inline
         self.setButtonType(.momentaryChange)
         self.wantsLayer = true
         self.layer?.cornerRadius = 6
         self.layer?.masksToBounds = true
-        self.translatesAutoresizingMaskIntoConstraints = false
         updateStyle()
     }
 
@@ -390,6 +395,10 @@ private final class FilterPillButton: NSButton {
         trackingRef = area
     }
 
+    override func mouseDown(with event: NSEvent) {
+        onMouseDown?(self, event)
+    }
+
     override func mouseEntered(with event: NSEvent) {
         isHovered = true
         updateStyle()
@@ -410,8 +419,19 @@ private final class FilterPillButton: NSButton {
     private func updateStyle() {
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
-        if isSelectedPill {
+        if isDraggingPill {
+            layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.22).cgColor
+            layer?.borderWidth = 0.75
+            layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.45).cgColor
+            attributedTitle = NSAttributedString(string: filter.title, attributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+                .foregroundColor: NSColor.controlAccentColor,
+                .paragraphStyle: paragraph
+            ])
+        } else if isSelectedPill {
             layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.16).cgColor
+            layer?.borderWidth = 0
+            layer?.borderColor = nil
             attributedTitle = NSAttributedString(string: filter.title, attributes: [
                 .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
                 .foregroundColor: NSColor.controlAccentColor,
@@ -421,6 +441,8 @@ private final class FilterPillButton: NSButton {
             layer?.backgroundColor = isHovered
                 ? NSColor.labelColor.withAlphaComponent(0.06).cgColor
                 : NSColor.clear.cgColor
+            layer?.borderWidth = 0
+            layer?.borderColor = nil
             attributedTitle = NSAttributedString(string: filter.title, attributes: [
                 .font: NSFont.systemFont(ofSize: 12, weight: .regular),
                 .foregroundColor: isHovered ? NSColor.labelColor : NSColor.secondaryLabelColor,
@@ -430,8 +452,181 @@ private final class FilterPillButton: NSButton {
     }
 }
 
+/// Top filter bar where `.all` stays pinned at index 0 and the remaining 4 tabs
+/// support smooth horizontal drag-to-reorder without conflicting with 0-delay hover switching.
+private final class FilterBarView: NSView {
+    private let spacing: CGFloat = 4
+    private var buttons: [FilterPillButton] = []
+    private weak var draggingButton: FilterPillButton?
+    private var selectedFilter: HistoryFilter = .all
+
+    var onSelectFilter: ((HistoryFilter) -> Void)?
+    var onHoverFilter: ((HistoryFilter) -> Void)?
+    var onOrderChanged: (([HistoryFilter]) -> Void)?
+
+    var currentOrder: [HistoryFilter] {
+        buttons.map(\.filter)
+    }
+
+    init(initialOrder: [HistoryFilter]) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        rebuildButtons(order: initialOrder)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func syncOrder(_ order: [HistoryFilter]) {
+        let normalized = HistoryFilter.normalizedOrder(order)
+        if currentOrder == normalized { return }
+        rebuildButtons(order: normalized)
+        needsLayout = true
+    }
+
+    func setSelectedFilter(_ filter: HistoryFilter) {
+        selectedFilter = filter
+        for btn in buttons {
+            btn.isSelectedPill = (btn.filter == filter)
+        }
+    }
+
+    func resetTransientStates() {
+        draggingButton = nil
+        for btn in buttons {
+            btn.resetHoverState()
+        }
+        needsLayout = true
+    }
+
+    private func rebuildButtons(order: [HistoryFilter]) {
+        for btn in buttons {
+            btn.removeFromSuperview()
+        }
+        buttons = HistoryFilter.normalizedOrder(order).map { filter in
+            let btn = FilterPillButton(filter: filter)
+            btn.isSelectedPill = (filter == selectedFilter)
+            btn.onHoverEntered = { [weak self] enteredFilter in
+                guard let self, self.draggingButton == nil else { return }
+                self.onHoverFilter?(enteredFilter)
+            }
+            btn.onMouseDown = { [weak self] pressedBtn, event in
+                self?.handleMouseDown(on: pressedBtn, event: event)
+            }
+            addSubview(btn)
+            return btn
+        }
+    }
+
+    private func slotFrame(for index: Int) -> NSRect {
+        guard !buttons.isEmpty, bounds.width > 0 else { return .zero }
+        let count = CGFloat(buttons.count)
+        let totalSpacing = spacing * max(0, count - 1)
+        let itemWidth = (bounds.width - totalSpacing) / count
+        let x = CGFloat(index) * (itemWidth + spacing)
+        return NSRect(x: x, y: 0, width: itemWidth, height: bounds.height)
+    }
+
+    override func layout() {
+        super.layout()
+        for (idx, btn) in buttons.enumerated() where btn !== draggingButton {
+            btn.frame = slotFrame(for: idx)
+        }
+    }
+
+    private func handleMouseDown(on button: FilterPillButton, event: NSEvent) {
+        // Slot 0 (`.all`) is always pinned on the far left.
+        guard button.filter != .all,
+              var currentIndex = buttons.firstIndex(where: { $0 === button }),
+              currentIndex > 0,
+              let window else {
+            onSelectFilter?(button.filter)
+            return
+        }
+
+        let startPoint = convert(event.locationInWindow, from: nil)
+        let initialOriginX = button.frame.origin.x
+        let minX = slotFrame(for: 1).minX
+        let maxX = slotFrame(for: buttons.count - 1).minX
+        let stepWidth = max(1, slotFrame(for: 1).width + spacing)
+        var didDrag = false
+
+        window.trackEvents(
+            matching: [.leftMouseDragged, .leftMouseUp],
+            timeout: NSEvent.foreverDuration,
+            mode: .eventTracking
+        ) { [weak self] trackedEvent, stop in
+            guard let self, let trackedEvent else {
+                stop.pointee = true
+                return
+            }
+
+            switch trackedEvent.type {
+            case .leftMouseDragged:
+                let currentPoint = self.convert(trackedEvent.locationInWindow, from: nil)
+                let dx = currentPoint.x - startPoint.x
+                if !didDrag && abs(dx) >= 4 {
+                    didDrag = true
+                    self.draggingButton = button
+                    for other in self.buttons where other !== button {
+                        other.resetHoverState()
+                    }
+                    button.isDraggingPill = true
+                    self.addSubview(button, positioned: .above, relativeTo: nil)
+                }
+
+                if didDrag {
+                    let clampedX = min(maxX, max(minX, initialOriginX + dx))
+                    button.frame.origin.x = clampedX
+
+                    let relativeCenter = button.frame.midX - minX
+                    let targetIndex = min(self.buttons.count - 1, max(1, 1 + Int(floor(relativeCenter / stepWidth))))
+                    if targetIndex != currentIndex {
+                        self.buttons.remove(at: currentIndex)
+                        self.buttons.insert(button, at: targetIndex)
+                        currentIndex = targetIndex
+
+                        NSAnimationContext.runAnimationGroup { ctx in
+                            ctx.duration = 0.14
+                            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                            for (idx, other) in self.buttons.enumerated() where other !== button {
+                                other.animator().frame = self.slotFrame(for: idx)
+                            }
+                        }
+                    }
+                }
+
+            case .leftMouseUp:
+                stop.pointee = true
+
+            default:
+                break
+            }
+        }
+
+        if didDrag {
+            let finalFrame = slotFrame(for: currentIndex)
+            draggingButton = nil
+            button.isDraggingPill = false
+            for other in buttons where other !== button {
+                other.resetHoverState()
+            }
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.12
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                button.animator().frame = finalFrame
+            }
+            onOrderChanged?(currentOrder)
+        } else {
+            onSelectFilter?(button.filter)
+        }
+    }
+}
+
 /// Maccy-style floating clipboard popup:
-/// - Top compact filter pills (全部 / 收藏 / 文本 / 图片 / 文件)
+/// - Top compact filter pills (全部 / 文本 / 图片 / 文件 / 收藏)
 /// - Compact search bar at the bottom (auto-focused on open for instant typing)
 /// - Mouse hover highlights row; single click or Enter immediately pastes
 /// - Purges preview & transient image caches the moment it closes
@@ -447,7 +642,7 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
     private let tableView: HoverClipTableView
     private let scrollView: NSScrollView
     private let emptyLabel: NSTextField
-    private var filterButtons: [FilterPillButton] = []
+    private let filterBarView: FilterBarView
 
     private var items: [ClipItem] = []
     private var currentFilter: HistoryFilter = .all
@@ -541,6 +736,7 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
         empty.translatesAutoresizingMaskIntoConstraints = false
         empty.isHidden = true
         self.emptyLabel = empty
+        self.filterBarView = FilterBarView(initialOrder: settings.filterOrder)
 
         super.init()
 
@@ -602,24 +798,20 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
         borderBox.contentViewMargins = .zero
         borderBox.translatesAutoresizingMaskIntoConstraints = false
 
-        // Top filter bar: 全部 / 收藏 / 文本 / 图片 / 文件
-        let filterStack = NSStackView()
-        filterStack.orientation = .horizontal
-        filterStack.alignment = .centerY
-        filterStack.distribution = .fillEqually
-        filterStack.spacing = 4
-        filterStack.translatesAutoresizingMaskIntoConstraints = false
-
-        filterButtons = HistoryFilter.allCases.map { filter in
-            let btn = FilterPillButton(filter: filter, target: self, action: #selector(filterButtonClicked(_:)))
-            btn.heightAnchor.constraint(equalToConstant: 24).isActive = true
-            btn.isSelectedPill = (filter == currentFilter)
-            btn.onHoverEntered = { [weak self] enteredFilter in
-                guard let self, self.panel.isVisible else { return }
-                self.selectFilter(enteredFilter)
-            }
-            filterStack.addArrangedSubview(btn)
-            return btn
+        // Top filter bar: 全部 (pinned left) + 文本 / 图片 / 文件 / 收藏 (drag to reorder)
+        filterBarView.setSelectedFilter(currentFilter)
+        filterBarView.onHoverFilter = { [weak self] enteredFilter in
+            guard let self, self.panel.isVisible else { return }
+            self.selectFilter(enteredFilter)
+        }
+        filterBarView.onSelectFilter = { [weak self] clickedFilter in
+            guard let self, self.panel.isVisible else { return }
+            self.selectFilter(clickedFilter)
+        }
+        filterBarView.onOrderChanged = { [weak self] newOrder in
+            guard let self else { return }
+            self.settings.filterOrder = newOrder
+            self.panel.makeFirstResponder(self.searchField)
         }
 
         let topDivider = makeDivider()
@@ -675,7 +867,7 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
         footer.addSubview(searchPill)
         footer.addSubview(actionStack)
 
-        effect.addSubview(filterStack)
+        effect.addSubview(filterBarView)
         effect.addSubview(topDivider)
         effect.addSubview(scrollView)
         effect.addSubview(emptyLabel)
@@ -689,12 +881,12 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
             borderBox.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
             borderBox.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
 
-            filterStack.topAnchor.constraint(equalTo: effect.topAnchor, constant: 7),
-            filterStack.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 10),
-            filterStack.trailingAnchor.constraint(equalTo: effect.trailingAnchor, constant: -10),
-            filterStack.heightAnchor.constraint(equalToConstant: 24),
+            filterBarView.topAnchor.constraint(equalTo: effect.topAnchor, constant: 7),
+            filterBarView.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 10),
+            filterBarView.trailingAnchor.constraint(equalTo: effect.trailingAnchor, constant: -10),
+            filterBarView.heightAnchor.constraint(equalToConstant: 24),
 
-            topDivider.topAnchor.constraint(equalTo: filterStack.bottomAnchor, constant: 6),
+            topDivider.topAnchor.constraint(equalTo: filterBarView.bottomAnchor, constant: 6),
             topDivider.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
             topDivider.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
             topDivider.heightAnchor.constraint(equalToConstant: 0.5),
@@ -769,6 +961,7 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
             previousApp = nil
         }
 
+        filterBarView.syncOrder(settings.filterOrder)
         currentFilter = .all
         updateFilterButtonStates()
         searchField.stringValue = ""
@@ -795,9 +988,7 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
         previewDebounceWorkItem = nil
         searchDebounceWorkItem?.cancel()
         searchDebounceWorkItem = nil
-        for btn in filterButtons {
-            btn.resetHoverState()
-        }
+        filterBarView.resetTransientStates()
         searchGeneration += 1
         previousApp = nil
         contextMenuItemID = nil
@@ -827,9 +1018,7 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
     }
 
     private func updateFilterButtonStates() {
-        for btn in filterButtons {
-            btn.isSelectedPill = (btn.filter == currentFilter)
-        }
+        filterBarView.setSelectedFilter(currentFilter)
     }
 
     private func selectFilter(_ filter: HistoryFilter) {
@@ -848,12 +1037,12 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
         panel.makeFirstResponder(searchField)
     }
 
-    @objc private func filterButtonClicked(_ sender: FilterPillButton) {
-        selectFilter(sender.filter)
-    }
-
     private func reloadItems(searchQuery: String, filter: HistoryFilter? = nil) {
         let activeFilter = filter ?? currentFilter
+        let preserveSelectedID: UUID? = (displayedSearchQuery == searchQuery && displayedFilter == activeFilter
+            && tableView.selectedRow >= 0 && tableView.selectedRow < items.count)
+            ? items[tableView.selectedRow].id
+            : nil
         searchDebounceWorkItem?.cancel()
         searchDebounceWorkItem = nil
         searchGeneration += 1
@@ -864,7 +1053,7 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
         )
         displayedSearchQuery = searchQuery
         displayedFilter = activeFilter
-        applyLoadedItems(items)
+        applyLoadedItems(items, preferredSelectionID: preserveSelectedID)
     }
 
     private func ensureSearchResultsUpToDate() {
@@ -903,7 +1092,8 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.06, execute: work)
     }
 
-    private func applyLoadedItems(_ loaded: [ClipItem]) {
+    private func applyLoadedItems(_ loaded: [ClipItem], preferredSelectionID: UUID? = nil) {
+        let previousRow = tableView.selectedRow
         tableView.reloadData()
         emptyLabel.isHidden = !loaded.isEmpty
         if loaded.isEmpty {
@@ -921,10 +1111,18 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
         }
 
         if !loaded.isEmpty {
-            let targetRow = max(0, min(tableView.selectedRow, loaded.count - 1))
+            let targetRow: Int
+            if let preferredSelectionID,
+               let preservedRow = loaded.firstIndex(where: { $0.id == preferredSelectionID }) {
+                targetRow = preservedRow
+            } else {
+                targetRow = max(0, min(previousRow, loaded.count - 1))
+            }
             tableView.selectRowIndexes(IndexSet(integer: targetRow), byExtendingSelection: false)
             schedulePreview(forRow: targetRow)
         } else {
+            previewDebounceWorkItem?.cancel()
+            previewDebounceWorkItem = nil
             previewController.hideAndRelease()
         }
     }
@@ -1046,9 +1244,9 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
             return true
         }
 
-        // Tab / Shift+Tab cycles top filter tabs while keeping search input focused
+        // Tab / Shift+Tab cycles top filter tabs in the current visual order while keeping search input focused
         if event.keyCode == UInt16(kVK_Tab) && (flags.isEmpty || flags == .shift) {
-            let allFilters = HistoryFilter.allCases
+            let allFilters = filterBarView.currentOrder
             if let idx = allFilters.firstIndex(of: currentFilter) {
                 let delta = flags == .shift ? -1 : 1
                 let nextIdx = (idx + delta + allFilters.count) % allFilters.count
@@ -1097,9 +1295,13 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
 
         // Option + Delete deletes selected item only when search field is empty,
         // preserving macOS standard "delete previous word" editing while searching.
+        // Key auto-repeat is consumed so holding ⌥⌫ to clear search text can never cascade-delete history/favorites.
         if flags == .option && (event.keyCode == UInt16(kVK_Delete) || event.keyCode == UInt16(kVK_ForwardDelete)) {
             if !searchField.stringValue.isEmpty {
                 return false
+            }
+            guard !event.isARepeat else {
+                return true
             }
             ensureSearchResultsUpToDate()
             deleteSelected()
@@ -1187,9 +1389,12 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
         }
 
         let item = items[row]
+        let expectedID = item.id
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.panel.isVisible else { return }
-            self.previewController.showPreview(for: item, beside: self.panel.frame)
+            let selected = self.tableView.selectedRow
+            guard selected >= 0, selected < self.items.count, self.items[selected].id == expectedID else { return }
+            self.previewController.showPreview(for: self.items[selected], beside: self.panel.frame)
         }
         previewDebounceWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)

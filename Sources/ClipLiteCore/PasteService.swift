@@ -146,11 +146,12 @@ public final class PasteService {
 
         // Wait until the target app is actually frontmost (polling every 15ms up to 260ms).
         // Never blindly fire Cmd+V on timeout, target change, clipboard change, or superseded operation.
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds + 260_000_000
         sendCommandVWhenReady(
             targetPID: targetPID,
             writtenChangeCount: writtenChangeCount,
             operationID: opID,
-            deadline: Date().addingTimeInterval(0.26)
+            deadlineUptimeNs: deadlineNs
         )
         return .pastedAutomatically
     }
@@ -159,16 +160,19 @@ public final class PasteService {
         targetPID: pid_t,
         writtenChangeCount: Int,
         operationID: UInt64,
-        deadline: Date
+        deadlineUptimeNs: UInt64
     ) {
         guard operationID == currentOperationID else { return }
         guard pasteboardProvider().changeCount == writtenChangeCount else { return }
+        guard DispatchTime.now().uptimeNanoseconds < deadlineUptimeNs else { return }
 
         if frontmostPIDProvider() == targetPID {
             // Brief settle pause after window activation before synthesizing Cmd+V,
-            // followed by a final verification of frontmost app, clipboard, and operation ID.
+            // followed by a final verification of monotonic deadline, frontmost app, clipboard, and operation ID.
+            let settleHardCapNs = deadlineUptimeNs + 40_000_000
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
                 guard let self else { return }
+                guard DispatchTime.now().uptimeNanoseconds <= settleHardCapNs else { return }
                 guard operationID == self.currentOperationID else { return }
                 guard self.pasteboardProvider().changeCount == writtenChangeCount else { return }
                 guard self.frontmostPIDProvider() == targetPID else { return }
@@ -177,15 +181,12 @@ public final class PasteService {
             return
         }
 
-        // On timeout, safely leave the item on the pasteboard instead of pasting into another app.
-        guard Date() < deadline else { return }
-
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { [weak self] in
             self?.sendCommandVWhenReady(
                 targetPID: targetPID,
                 writtenChangeCount: writtenChangeCount,
                 operationID: operationID,
-                deadline: deadline
+                deadlineUptimeNs: deadlineUptimeNs
             )
         }
     }

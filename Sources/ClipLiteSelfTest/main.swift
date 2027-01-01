@@ -544,4 +544,68 @@ let missingPreview = PreviewPanelController.buildFilePreview(
 )
 check(missingPreview.attributedBody.string.contains("已被移动或删除"), "Missing file preview must indicate deleted/moved status")
 print("PASS: Lightweight file preview metadata (size, modification time, missing guard)")
+
+// 14. Test custom filter order normalization & persistence (`.all` pinned at index 0)
+let filterOrderSuiteName = "dev.cliplite.selftest.filterorder.\(UUID().uuidString)"
+let filterOrderDefaults = UserDefaults(suiteName: filterOrderSuiteName)!
+defer { filterOrderDefaults.removePersistentDomain(forName: filterOrderSuiteName) }
+let filterOrderSettings = AppSettings(defaults: filterOrderDefaults)
+check(filterOrderSettings.filterOrder == [.all, .text, .image, .file, .favorites], "Default filter order must place favorites at far right")
+
+filterOrderSettings.filterOrder = [.favorites, .image, .all, .file, .text, .favorites]
+check(filterOrderSettings.filterOrder == [.all, .favorites, .image, .file, .text], "Normalized filter order must pin .all first and deduplicate")
+
+filterOrderDefaults.set(["image", "unknown_key"], forKey: "filterOrder_v1")
+check(filterOrderSettings.filterOrder == [.all, .image, .text, .file, .favorites], "Corrupt/partial persisted filter order must recover missing filters cleanly")
+print("PASS: Custom filter tab order normalization & persistence")
+
+// 15. Test EXIF orientation preservation on TIFF/HEIC transcoding, empty-HTML+RTF fallback, and monotonic paste deadline
+let orientCtx = CGContext(
+    data: nil,
+    width: 96,
+    height: 48,
+    bitsPerComponent: 8,
+    bytesPerRow: 96 * 4,
+    space: CGColorSpaceCreateDeviceRGB(),
+    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+)!
+orientCtx.setFillColor(red: 0.2, green: 0.5, blue: 0.9, alpha: 1.0)
+orientCtx.fill(CGRect(x: 0, y: 0, width: 96, height: 48))
+let orientCG = orientCtx.makeImage()!
+let tiffData = NSMutableData()
+let tiffDest = CGImageDestinationCreateWithData(tiffData, UTType.tiff.identifier as CFString, 1, nil)!
+CGImageDestinationAddImage(tiffDest, orientCG, [kCGImagePropertyOrientation: 6] as CFDictionary)
+check(CGImageDestinationFinalize(tiffDest), "Synthetic orientation-6 TIFF creation should succeed")
+
+if let savedPortrait = imageStore.saveImage(data: tiffData as Data, id: UUID()) {
+    check(savedPortrait.width == 48 && savedPortrait.height == 96, "Orientation-6 TIFF must report upright 48x96 dimensions")
+    let portraitThumb = imageStore.loadThumbnail(thumbnailFilename: savedPortrait.thumbnailFilename, fallbackImageFilename: nil)
+    let portraitPreview = imageStore.loadPreviewImage(imageFilename: savedPortrait.imageFilename)
+    check(portraitThumb != nil && portraitThumb!.size.height > portraitThumb!.size.width, "Orientation-6 thumbnail must be portrait")
+    check(portraitPreview != nil && portraitPreview!.size.height > portraitPreview!.size.width, "Orientation-6 transcoded preview must be portrait")
+} else {
+    check(false, "saveImage failed for orientation-6 TIFF")
+}
+
+let validRTF = Data(#"{\rtf1\ansi ValidRTFFallback}"#.utf8)
+let emptyHTMLWithRTF = ClipboardMonitor.prepareTextCapture(
+    rawText: nil,
+    htmlData: Data("<p><br></p>".utf8),
+    rtfData: validRTF
+)
+check(
+    emptyHTMLWithRTF != nil && emptyHTMLWithRTF!.text.contains("ValidRTFFallback") && emptyHTMLWithRTF!.htmlContent == nil,
+    "Empty HTML alongside valid RTF must fall back to RTF without retaining empty HTML"
+)
+
+// Monotonic deadline guard under main-thread stall
+let prevPasteSentCount = cmdVCount
+let stallItem = ClipItem(kind: .text, title: "StallTest", textContent: "StallTest", contentHash: "stall_1")
+_ = pasteTestStore.upsert(stallItem, maxUnpinned: 10)
+let stallOutcome = pasteService.selectAndPaste(item: stallItem, targetPID: 4242, activateTarget: { true })
+check(stallOutcome == .pastedAutomatically, "Stall test should schedule paste")
+Thread.sleep(forTimeInterval: 0.35)
+RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+check(cmdVCount == prevPasteSentCount, "Stalled main thread past deadline must NOT fire Cmd+V")
+print("PASS: EXIF orientation preservation, empty-HTML+RTF fallback, and monotonic paste deadline")
 print("ALL SELF-TESTS PASSED!")

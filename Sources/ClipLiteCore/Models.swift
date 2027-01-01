@@ -9,19 +9,58 @@ public enum ClipItemKind: Int, Codable, Sendable {
 
 public enum HistoryFilter: Int, CaseIterable, Sendable {
     case all = 0
-    case favorites = 1
-    case text = 2
-    case image = 3
-    case file = 4
+    case text = 1
+    case image = 2
+    case file = 3
+    case favorites = 4
+
+    public static let defaultOrder: [HistoryFilter] = [.all, .text, .image, .file, .favorites]
+    public static let reorderableFilters: [HistoryFilter] = [.text, .image, .file, .favorites]
 
     public var title: String {
         switch self {
         case .all: return "全部"
-        case .favorites: return "收藏"
         case .text: return "文本"
         case .image: return "图片"
         case .file: return "文件"
+        case .favorites: return "收藏"
         }
+    }
+
+    public var storageKey: String {
+        switch self {
+        case .all: return "all"
+        case .text: return "text"
+        case .image: return "image"
+        case .file: return "file"
+        case .favorites: return "favorites"
+        }
+    }
+
+    public init?(storageKey: String) {
+        switch storageKey {
+        case "all": self = .all
+        case "text": self = .text
+        case "image": self = .image
+        case "file": self = .file
+        case "favorites": self = .favorites
+        default: return nil
+        }
+    }
+
+    /// Always pins `.all` at index 0 and guarantees all 4 reorderable filters appear exactly once.
+    public static func normalizedOrder(_ raw: [HistoryFilter]) -> [HistoryFilter] {
+        var result: [HistoryFilter] = [.all]
+        var seen: Set<HistoryFilter> = [.all]
+        for filter in raw where !seen.contains(filter) {
+            result.append(filter)
+            seen.insert(filter)
+        }
+        for filter in reorderableFilters where !seen.contains(filter) {
+            result.append(filter)
+            seen.insert(filter)
+        }
+        return result
     }
 }
 
@@ -131,6 +170,7 @@ public final class AppSettings {
         static let hotKeyEnabled = "hotKeyEnabled"
         static let hotKeyCode = "hotKeyCode_v2"
         static let hotKeyModifiers = "hotKeyModifiers_v2"
+        static let filterOrder = "filterOrder_v1"
     }
 
     public init(defaults: UserDefaults = .standard) {
@@ -241,6 +281,21 @@ public final class AppSettings {
         }
         set {
             defaults.set(Int(newValue), forKey: Keys.hotKeyModifiers)
+        }
+    }
+
+    /// Order of top filter pills (`.all` is always pinned first; remaining 4 are user-reorderable).
+    public var filterOrder: [HistoryFilter] {
+        get {
+            guard let keys = defaults.stringArray(forKey: Keys.filterOrder) else {
+                return HistoryFilter.defaultOrder
+            }
+            let parsed = keys.compactMap(HistoryFilter.init(storageKey:))
+            return HistoryFilter.normalizedOrder(parsed)
+        }
+        set {
+            let normalized = HistoryFilter.normalizedOrder(newValue)
+            defaults.set(normalized.map(\.storageKey), forKey: Keys.filterOrder)
         }
     }
 }

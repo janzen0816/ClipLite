@@ -25,10 +25,12 @@ public final class ImageStore {
     private let cacheQueue = DispatchQueue(label: "dev.cliplite.imagestore.cache", qos: .userInitiated)
     private var delayedThumbnailPurgeWorkItem: DispatchWorkItem?
 
-    /// Counters for observability and testing.
+    /// Counters and cache-purge generations so background decodes never repopulate purged caches.
     private let lock = NSLock()
     private var cachedPreviewKeys = Set<String>()
     private var cachedThumbnailKeys = Set<String>()
+    private var previewCacheEpoch: UInt64 = 0
+    private var thumbnailCacheEpoch: UInt64 = 0
 
     public init(baseDirectory: URL) throws {
         self.imagesDirectory = baseDirectory.appendingPathComponent("images", isDirectory: true)
@@ -56,9 +58,15 @@ public final class ImageStore {
             }
 
             let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-            let width = (properties?[kCGImagePropertyPixelWidth] as? Int) ?? 0
-            let height = (properties?[kCGImagePropertyPixelHeight] as? Int) ?? 0
-            guard width > 0 && height > 0 else { return nil }
+            let rawWidth = (properties?[kCGImagePropertyPixelWidth] as? Int) ?? 0
+            let rawHeight = (properties?[kCGImagePropertyPixelHeight] as? Int) ?? 0
+            guard rawWidth > 0 && rawHeight > 0 else { return nil }
+
+            let orientation = (properties?[kCGImagePropertyOrientation] as? Int) ?? 1
+            let swapsDimensions = (5...8).contains(orientation)
+            let width = swapsDimensions ? rawHeight : rawWidth
+            let height = swapsDimensions ? rawWidth : rawHeight
+            let maxDimension = max(rawWidth, rawHeight)
 
             let sourceType = CGImageSourceGetType(source) as String?
             let imageFilename: String
@@ -71,21 +79,17 @@ public final class ImageStore {
                 imageFilename = "\(id.uuidString).jpg"
                 finalBytes = data
             } else if sourceType == UTType.heic.identifier || sourceType == UTType.heif.identifier {
-                // Convert iPhone HEIC/HEIF photos to widely compatible, compact JPEG instead of huge PNG.
+                // Convert iPhone HEIC/HEIF photos to widely compatible, compact upright JPEG.
                 imageFilename = "\(id.uuidString).jpg"
-                guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, [
-                    kCGImageSourceShouldCache: false
-                ] as CFDictionary),
+                guard let cgImage = createUprightFullCGImage(from: source, maxDimension: maxDimension, orientation: orientation),
                       let jpegData = encodeCGImage(cgImage, type: UTType.jpeg.identifier as CFString, quality: 0.90) else {
                     return nil
                 }
                 finalBytes = jpegData
             } else {
-                // Convert TIFF or other clipboard bitmap formats to compact PNG once.
+                // Convert TIFF or other clipboard bitmap formats to compact upright PNG once.
                 imageFilename = "\(id.uuidString).png"
-                guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, [
-                    kCGImageSourceShouldCache: false
-                ] as CFDictionary),
+                guard let cgImage = createUprightFullCGImage(from: source, maxDimension: maxDimension, orientation: orientation),
                       let pngData = encodeCGImage(cgImage, type: UTType.png.identifier as CFString, quality: nil) else {
                     return nil
                 }
@@ -135,6 +139,7 @@ public final class ImageStore {
         if let cached = thumbnailCache.object(forKey: key as NSString) {
             return cached
         }
+        let epoch = lock.withLock { thumbnailCacheEpoch }
 
         return autoreleasepool {
             let url: URL
@@ -157,8 +162,11 @@ public final class ImageStore {
             let size = NSSize(width: CGFloat(cgImage.width) / 2.0, height: CGFloat(cgImage.height) / 2.0)
             let image = NSImage(cgImage: cgImage, size: size)
             let cost = cgImage.bytesPerRow * cgImage.height
-            thumbnailCache.setObject(image, forKey: key as NSString, cost: cost)
-            _ = lock.withLock { cachedThumbnailKeys.insert(key) }
+            lock.withLock {
+                guard thumbnailCacheEpoch == epoch else { return }
+                thumbnailCache.setObject(image, forKey: key as NSString, cost: cost)
+                cachedThumbnailKeys.insert(key)
+            }
             return image
         }
     }
@@ -170,6 +178,7 @@ public final class ImageStore {
         if let cached = previewCache.object(forKey: cacheKey as NSString) {
             return cached
         }
+        let epoch = lock.withLock { previewCacheEpoch }
 
         return autoreleasepool {
             let url = imagesDirectory.appendingPathComponent(imageFilename)
@@ -181,8 +190,11 @@ public final class ImageStore {
                 size: NSSize(width: CGFloat(cgImage.width) / 2.0, height: CGFloat(cgImage.height) / 2.0)
             )
             let cost = cgImage.bytesPerRow * cgImage.height
-            previewCache.setObject(image, forKey: cacheKey as NSString, cost: cost)
-            _ = lock.withLock { cachedPreviewKeys.insert(cacheKey) }
+            lock.withLock {
+                guard previewCacheEpoch == epoch else { return }
+                previewCache.setObject(image, forKey: cacheKey as NSString, cost: cost)
+                cachedPreviewKeys.insert(cacheKey)
+            }
             return image
         }
     }
@@ -202,18 +214,27 @@ public final class ImageStore {
     /// Called immediately when the popup hides: purges large preview cache right away,
     /// and schedules thumbnail cache purge after brief idle delay (2s).
     public func purgeTransientCaches(purgeThumbnailsImmediately: Bool = false) {
-        previewCache.removeAllObjects()
-        lock.withLock { cachedPreviewKeys.removeAll() }
+        lock.withLock {
+            previewCacheEpoch &+= 1
+            previewCache.removeAllObjects()
+            cachedPreviewKeys.removeAll()
+        }
 
         cancelDelayedThumbnailPurge()
         if purgeThumbnailsImmediately {
-            thumbnailCache.removeAllObjects()
-            lock.withLock { cachedThumbnailKeys.removeAll() }
+            lock.withLock {
+                thumbnailCacheEpoch &+= 1
+                thumbnailCache.removeAllObjects()
+                cachedThumbnailKeys.removeAll()
+            }
         } else {
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
-                self.thumbnailCache.removeAllObjects()
-                self.lock.withLock { self.cachedThumbnailKeys.removeAll() }
+                self.lock.withLock {
+                    self.thumbnailCacheEpoch &+= 1
+                    self.thumbnailCache.removeAllObjects()
+                    self.cachedThumbnailKeys.removeAll()
+                }
             }
             cacheQueue.async { [weak self] in
                 self?.delayedThumbnailPurgeWorkItem = work
@@ -280,6 +301,22 @@ public final class ImageStore {
     }
 
     // MARK: - Private Helpers
+
+    private func createUprightFullCGImage(from source: CGImageSource, maxDimension: Int, orientation: Int) -> CGImage? {
+        if orientation == 1 {
+            return CGImageSourceCreateImageAtIndex(source, 0, [
+                kCGImageSourceShouldCache: false
+            ] as CFDictionary)
+        }
+        // Applies EXIF orientation transform directly to pixel data so transcoded JPEG/PNG is upright.
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: false,
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceThumbnailMaxPixelSize: maxDimension
+        ] as CFDictionary)
+    }
 
     private func downsampleImage(at url: URL, maxPixelSize: Int) -> CGImage? {
         let sourceOptions: [CFString: Any] = [
