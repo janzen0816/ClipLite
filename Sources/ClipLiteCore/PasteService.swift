@@ -222,19 +222,19 @@ public final class PasteService {
     }
 
     /// Checks which paths in a Finder file item still exist on disk before batch pasting.
-    public static func inspectFileAvailability(for item: ClipItem) -> (existing: [String], missingCount: Int) {
-        guard item.kind == .file else { return ([], 0) }
+    public static func inspectFileAvailability(for item: ClipItem) -> (existing: [String], missing: [String]) {
+        guard item.kind == .file else { return ([], []) }
         var existing: [String] = []
-        var missingCount = 0
+        var missing: [String] = []
         let fm = FileManager.default
         for path in item.filePaths {
             if fm.fileExists(atPath: path) {
                 existing.append(path)
             } else {
-                missingCount += 1
+                missing.append(path)
             }
         }
-        return (existing, missingCount)
+        return (existing, missing)
     }
 
     @discardableResult

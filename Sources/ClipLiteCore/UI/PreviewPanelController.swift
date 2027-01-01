@@ -227,10 +227,10 @@ public final class PreviewPanelController {
             let targetSize = computeImagePanelSize(
                 width: item.imageWidth,
                 height: item.imageHeight,
-                maxHeight: anchorFrame.height
+                anchorFrame: anchorFrame
             )
             metaLabel.stringValue = "\(item.imageFormatLabel) · \(item.formattedImageMeta) · \(Self.relativeTimeString(from: item.lastUsedAt))"
-            positionPanel(size: targetSize, beside: anchorFrame, matchAnchorHeight: false)
+            positionPanel(size: targetSize, beside: anchorFrame, preserveHeightOnWidthClamp: false)
             panel.orderFront(nil)
 
             let expectedID = item.id
@@ -252,16 +252,18 @@ public final class PreviewPanelController {
             let relativeTime = Self.relativeTimeString(from: item.lastUsedAt)
             metaLabel.stringValue = "\(formatTag) · \(item.textLength) 字符 · \(relativeTime)"
 
-            let panelSize = NSSize(width: 360, height: anchorFrame.height)
-            positionPanel(size: panelSize, beside: anchorFrame, matchAnchorHeight: true)
-
             let expectedID = item.id
             if let inlineText = item.textContent {
-                applyPreviewText(inlineText)
+                let attributed = makePreviewAttributedText(inlineText)
+                applyAttributedPreview(attributed)
                 metaLabel.stringValue = "\(formatTag) · \(inlineText.count) 字符 · \(relativeTime)"
+                let dynamicSize = computeTextPanelSize(for: attributed, anchorFrame: anchorFrame)
+                positionPanel(size: dynamicSize, beside: anchorFrame, preserveHeightOnWidthClamp: true)
                 panel.orderFront(nil)
             } else {
                 textView.string = ""
+                let initialSize = NSSize(width: 360, height: anchorFrame.height)
+                positionPanel(size: initialSize, beside: anchorFrame, preserveHeightOnWidthClamp: true)
                 panel.orderFront(nil)
                 previewLoadQueue.async { [weak self] in
                     guard let self else { return }
@@ -269,8 +271,11 @@ public final class PreviewPanelController {
                     let fullText = fullItem?.textContent ?? item.title
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.currentItemID == expectedID, self.panel.isVisible else { return }
-                        self.applyPreviewText(fullText)
+                        let attributed = self.makePreviewAttributedText(fullText)
+                        self.applyAttributedPreview(attributed)
                         self.metaLabel.stringValue = "\(formatTag) · \(fullText.count) 字符 · \(relativeTime)"
+                        let dynamicSize = self.computeTextPanelSize(for: attributed, anchorFrame: self.currentAnchorFrame)
+                        self.positionPanel(size: dynamicSize, beside: self.currentAnchorFrame, preserveHeightOnWidthClamp: true)
                     }
                 }
             }
@@ -293,15 +298,16 @@ public final class PreviewPanelController {
                     pixelHeight: item.imageHeight,
                     anchorFrame: anchorFrame
                 )
-                positionPanel(size: dynamicSize, beside: anchorFrame, matchAnchorHeight: false)
+                positionPanel(size: dynamicSize, beside: anchorFrame, preserveHeightOnWidthClamp: false)
             } else {
                 let panelSize = NSSize(width: 360, height: anchorFrame.height)
-                positionPanel(size: panelSize, beside: anchorFrame, matchAnchorHeight: true)
+                positionPanel(size: panelSize, beside: anchorFrame, preserveHeightOnWidthClamp: true)
             }
             panel.orderFront(nil)
 
             let backingScale = panel.screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-            let qlTargetSize = CGSize(width: 560, height: max(420, anchorFrame.height))
+            let qlMaxHeight = max(PopupPanelController.maxPopupHeight, anchorFrame.height) - 42
+            let qlTargetSize = CGSize(width: 560, height: max(240, qlMaxHeight))
             previewLoadQueue.async { [weak self] in
                 guard let self else { return }
                 let summary = Self.buildFilePreview(
@@ -347,14 +353,19 @@ public final class PreviewPanelController {
                         )
                         self.fileCoverImageView.image = cover
                         self.setFileCoverVisible(true)
-                        self.positionPanel(size: dynamicSize, beside: self.currentAnchorFrame, matchAnchorHeight: false)
+                        self.positionPanel(size: dynamicSize, beside: self.currentAnchorFrame, preserveHeightOnWidthClamp: false)
                     } else if shouldRequestQuickLook, let url = singleFileURL {
+                        let fallbackSize = self.computeTextPanelSize(for: summary.attributedBody, anchorFrame: self.currentAnchorFrame)
+                        self.positionPanel(size: fallbackSize, beside: self.currentAnchorFrame, preserveHeightOnWidthClamp: true)
                         self.requestQuickLookCover(
                             for: url,
                             expectedID: expectedID,
                             targetSize: qlTargetSize,
                             scale: backingScale
                         )
+                    } else {
+                        let dynamicSize = self.computeTextPanelSize(for: summary.attributedBody, anchorFrame: self.currentAnchorFrame)
+                        self.positionPanel(size: dynamicSize, beside: self.currentAnchorFrame, preserveHeightOnWidthClamp: true)
                     }
                 }
             }
@@ -439,12 +450,12 @@ public final class PreviewPanelController {
                 )
                 self.fileCoverImageView.image = coverImage
                 self.setFileCoverVisible(true)
-                self.positionPanel(size: dynamicSize, beside: self.currentAnchorFrame, matchAnchorHeight: false)
+                self.positionPanel(size: dynamicSize, beside: self.currentAnchorFrame, preserveHeightOnWidthClamp: false)
             }
         }
     }
 
-    private func applyPreviewText(_ text: String) {
+    private func makePreviewAttributedText(_ text: String) -> NSAttributedString {
         // Show full text cleanly (safe upper guard at 100,000 chars for NSTextView layout speed).
         let maxDisplayChars = 100_000
         let displayText: String
@@ -457,7 +468,38 @@ public final class PreviewPanelController {
             .font: NSFont.systemFont(ofSize: 13),
             .foregroundColor: NSColor.labelColor
         ]
-        applyAttributedPreview(NSAttributedString(string: displayText, attributes: attrs))
+        return NSAttributedString(string: displayText, attributes: attrs)
+    }
+
+    /// Computes dynamic panel height for text and non-cover Finder list previews so short history popups
+    /// never squish multi-file or long-text previews, sharing the same maximum height ceiling as image previews.
+    private func computeTextPanelSize(for attributed: NSAttributedString, anchorFrame: NSRect) -> NSSize {
+        let panelWidth: CGFloat = 360
+        let anchorCenter = NSPoint(x: anchorFrame.midX, y: anchorFrame.midY)
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(anchorCenter) })
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(anchorFrame) })
+            ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        let maxPanelHeight = min(visible.height - 24, max(PopupPanelController.maxPopupHeight, anchorFrame.height))
+        let minPanelHeight = min(maxPanelHeight, max(160, anchorFrame.height))
+
+        guard attributed.length > 0 else {
+            return NSSize(width: panelWidth, height: minPanelHeight)
+        }
+        if attributed.length > 4000 {
+            return NSSize(width: panelWidth, height: maxPanelHeight)
+        }
+
+        // Scroll width = 360 - 18 = 342; minus textContainerInset (8) and lineFragmentPadding (10) = 324.
+        let measureWidth: CGFloat = 324
+        let rect = attributed.boundingRect(
+            with: NSSize(width: measureWidth, height: maxPanelHeight),
+            options: [.usesLineFragmentOrigin, .usesFontLeading]
+        )
+        let verticalChrome: CGFloat = 66
+        let desiredHeight = min(maxPanelHeight, max(minPanelHeight, ceil(rect.height + verticalChrome)))
+        return NSSize(width: panelWidth, height: desiredHeight)
     }
 
     private func applyAttributedPreview(_ attributed: NSAttributedString) {
@@ -727,9 +769,17 @@ public final class PreviewPanelController {
         return (result, footerParts.joined(separator: " · "))
     }
 
-    private func computeImagePanelSize(width: Int, height: Int, maxHeight: CGFloat) -> NSSize {
+    private func computeImagePanelSize(width: Int, height: Int, anchorFrame: NSRect) -> NSSize {
+        let verticalChrome: CGFloat = 42
+        let anchorCenter = NSPoint(x: anchorFrame.midX, y: anchorFrame.midY)
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(anchorCenter) })
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(anchorFrame) })
+            ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        let maxPanelH = min(visible.height - 24, max(PopupPanelController.maxPopupHeight, anchorFrame.height))
         let maxW: CGFloat = 560
-        let maxH: CGFloat = max(420, maxHeight)
+        let maxH: CGFloat = max(240, maxPanelH - verticalChrome)
         let minW: CGFloat = 260
         let minH: CGFloat = 140
 
@@ -746,7 +796,7 @@ public final class PreviewPanelController {
 
         let boxW = max(minW, min(maxW, ceil(drawW)))
         let boxH = max(minH, min(maxH, ceil(drawH)))
-        return NSSize(width: boxW + 20, height: boxH + 42)
+        return NSSize(width: boxW + 20, height: boxH + verticalChrome)
     }
 
     /// Computes dynamic panel size for Finder items with visual covers (images, videos, PDFs, docs)
@@ -763,7 +813,8 @@ public final class PreviewPanelController {
 
         let maxW: CGFloat = 560
         let maxScreenCoverH = max(240, visible.height - verticalChrome - 24)
-        let maxH: CGFloat = min(max(420, anchorFrame.height), maxScreenCoverH)
+        let imageAreaBudget = max(240, max(PopupPanelController.maxPopupHeight, anchorFrame.height) - 42)
+        let maxH: CGFloat = min(imageAreaBudget, maxScreenCoverH)
         let minPanelW: CGFloat = 340
         let minCoverH: CGFloat = 160
 
@@ -784,23 +835,19 @@ public final class PreviewPanelController {
         return NSSize(width: panelW, height: panelH)
     }
 
-    private func positionPanel(size: NSSize, beside anchorFrame: NSRect, matchAnchorHeight: Bool) {
+    private func positionPanel(size: NSSize, beside anchorFrame: NSRect, preserveHeightOnWidthClamp: Bool) {
         let anchorCenter = NSPoint(x: anchorFrame.midX, y: anchorFrame.midY)
         let screen = NSScreen.screens.first(where: { $0.frame.contains(anchorCenter) })
             ?? NSScreen.screens.first(where: { $0.frame.intersects(anchorFrame) })
             ?? NSScreen.main
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
-        var frame = Self.computeNonOverlappingFrame(
+        let frame = Self.computeNonOverlappingFrame(
             desiredSize: size,
             beside: anchorFrame,
             in: visible,
-            preserveHeight: matchAnchorHeight
+            preserveHeight: preserveHeightOnWidthClamp
         )
-        if matchAnchorHeight {
-            frame.origin.y = anchorFrame.origin.y
-            frame.size.height = anchorFrame.size.height
-        }
         panel.minSize = frame.size
         panel.maxSize = frame.size
         panel.setFrame(frame, display: true)

@@ -17,7 +17,7 @@ public enum UpdateChecker {
            !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return version
         }
-        return "1.2.1"
+        return "1.2.2"
     }
 
     public static func normalizedVersion(_ raw: String) -> String {

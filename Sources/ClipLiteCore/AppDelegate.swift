@@ -341,13 +341,42 @@ public final class ClipLiteAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func menuClearUnpinned() {
-        monitor.drainCaptureQueueSync()
-        monitor.skipCurrentPasteboardChangeCount()
-        let deleted = historyStore.clearUnpinned()
-        for media in deleted {
-            imageStore.deleteFiles(imageFilename: media.imageFilename, thumbnailFilename: media.thumbnailFilename)
+        let total = historyStore.totalCount()
+        let pinned = historyStore.pinnedCount()
+        let unpinned = max(0, total - pinned)
+        guard unpinned > 0 else {
+            imageStore.purgeTransientCaches(purgeThumbnailsImmediately: true)
+            return
         }
-        imageStore.purgeTransientCaches(purgeThumbnailsImmediately: true)
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "确认清空 \(unpinned) 条历史记录？"
+            if pinned > 0 {
+                alert.informativeText = "已收藏的 \(pinned) 条记录将会保留，其余未收藏条目及对应本地图片缓存将被永久删除，此操作不可撤销。"
+            } else {
+                alert.informativeText = "全部历史记录及已保存的本地图片缓存将被永久删除，此操作不可撤销。"
+            }
+            let clearBtn = alert.addButton(withTitle: "清空历史")
+            clearBtn.hasDestructiveAction = true
+            clearBtn.keyEquivalent = ""
+            let cancelBtn = alert.addButton(withTitle: "取消")
+            cancelBtn.keyEquivalent = "\u{1b}"
+
+            if alert.runModal() == .alertFirstButtonReturn {
+                self.monitor.drainCaptureQueueSync()
+                self.monitor.skipCurrentPasteboardChangeCount()
+                let deleted = self.historyStore.clearUnpinned()
+                for media in deleted {
+                    self.imageStore.deleteFiles(imageFilename: media.imageFilename, thumbnailFilename: media.thumbnailFilename)
+                }
+                self.imageStore.purgeTransientCaches(purgeThumbnailsImmediately: true)
+                self.preferencesController?.refreshIfVisible()
+            }
+        }
     }
 
     @objc private func menuQuit() {

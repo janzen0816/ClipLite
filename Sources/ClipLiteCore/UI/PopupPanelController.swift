@@ -645,11 +645,15 @@ private final class FilterBarView: NSView {
 /// - Mouse hover highlights row; single click or Enter immediately pastes
 /// - Purges preview & transient image caches the moment it closes
 public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
+    public static let maxPopupHeight: CGFloat = 550
+
     private let historyStore: HistoryStore
     private let imageStore: ImageStore
     private let pasteService: PasteService
     private let settings: AppSettings
     private let previewController: PreviewPanelController
+    private let noticeController = PasteNoticePanelController()
+    private var pendingNoticeWorkItem: DispatchWorkItem?
 
     private let panel: FloatingClipPanel
     private let searchField: NSTextField
@@ -696,7 +700,7 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
         self.previewController = PreviewPanelController(imageStore: imageStore, historyStore: historyStore)
 
         let panel = FloatingClipPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 370, height: 420),
+            contentRect: NSRect(x: 0, y: 0, width: 370, height: Self.maxPopupHeight),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -964,6 +968,9 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
     }
 
     public func show(statusItemFrame: NSRect? = nil) {
+        pendingNoticeWorkItem?.cancel()
+        pendingNoticeWorkItem = nil
+        noticeController.hide()
         imageStore.cancelDelayedThumbnailPurge()
 
         // Always refresh the target app on every open; clear it when ClipLite itself is frontmost
@@ -1143,42 +1150,47 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
 
     private func computeDesiredPanelHeight() -> CGFloat {
         let chromeHeight: CGFloat = 78
-        let visibleRows = max(3, min(items.count, 10))
-        return chromeHeight + CGFloat(visibleRows) * 37
+        let rowPitch: CGFloat = 37
+        let rows = max(3, items.count)
+        return min(Self.maxPopupHeight, chromeHeight + CGFloat(rows) * rowPitch)
     }
 
     private func positionPanel(size: NSSize, statusItemFrame: NSRect?) {
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let clampedSize = NSSize(
+            width: size.width,
+            height: min(size.height, max(240, visible.height - 24))
+        )
 
         var origin: NSPoint
         switch settings.popupPosition {
         case .cursor:
-            origin = NSPoint(x: mouse.x - 24, y: mouse.y - size.height + 12)
+            origin = NSPoint(x: mouse.x - 24, y: mouse.y - clampedSize.height + 12)
         case .center:
             origin = NSPoint(
-                x: visible.midX - size.width / 2.0,
-                y: visible.midY - size.height / 2.0 + 40
+                x: visible.midX - clampedSize.width / 2.0,
+                y: visible.midY - clampedSize.height / 2.0 + 40
             )
         case .menuBar:
             if let statusItemFrame, statusItemFrame.width > 0 {
                 origin = NSPoint(
-                    x: statusItemFrame.midX - size.width / 2.0,
-                    y: statusItemFrame.minY - size.height - 6
+                    x: statusItemFrame.midX - clampedSize.width / 2.0,
+                    y: statusItemFrame.minY - clampedSize.height - 6
                 )
             } else {
                 origin = NSPoint(
-                    x: visible.maxX - size.width - 16,
-                    y: visible.maxY - size.height - 8
+                    x: visible.maxX - clampedSize.width - 16,
+                    y: visible.maxY - clampedSize.height - 8
                 )
             }
         }
 
-        origin.x = max(visible.minX + 8, min(origin.x, visible.maxX - size.width - 8))
-        origin.y = max(visible.minY + 8, min(origin.y, visible.maxY - size.height - 8))
+        origin.x = max(visible.minX + 8, min(origin.x, visible.maxX - clampedSize.width - 8))
+        origin.y = max(visible.minY + 8, min(origin.y, visible.maxY - clampedSize.height - 8))
 
-        panel.setFrame(NSRect(origin: origin, size: size), display: true)
+        panel.setFrame(NSRect(origin: origin, size: clampedSize), display: true)
         panel.invalidateShadow()
     }
 
@@ -1345,28 +1357,21 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
         guard row >= 0, row < items.count else { return }
         let item = items[row]
         let targetApp = previousApp
+        let popupFrame = panel.frame
 
-        hide()
-
-        // Guard against silent partial drops when a multi-file Finder batch has missing entries.
+        let partialBatchInfo: (totalCount: Int, pastedCount: Int, missingPaths: [String])?
         if item.kind == .file && item.filePaths.count > 1 {
             let availability = PasteService.inspectFileAvailability(for: item)
-            if !availability.existing.isEmpty && availability.missingCount > 0 {
-                NSApp.activate(ignoringOtherApps: true)
-                let alert = NSAlert()
-                alert.alertStyle = .warning
-                alert.messageText = "部分文件已移动或删除"
-                alert.informativeText = "原始批量记录共 \(item.filePaths.count) 项，其中 \(availability.missingCount) 项已失效。是否仅粘贴其余 \(availability.existing.count) 项？"
-                alert.addButton(withTitle: "仅粘贴其余 \(availability.existing.count) 项")
-                alert.addButton(withTitle: "取消")
-                if alert.runModal() != .alertFirstButtonReturn {
-                    if let targetApp, !targetApp.isTerminated {
-                        _ = targetApp.activate(options: [])
-                    }
-                    return
-                }
+            if !availability.existing.isEmpty && !availability.missing.isEmpty {
+                partialBatchInfo = (item.filePaths.count, availability.existing.count, availability.missing)
+            } else {
+                partialBatchInfo = nil
             }
+        } else {
+            partialBatchInfo = nil
         }
+
+        hide()
 
         let outcome = pasteService.selectAndPaste(
             item: item,
@@ -1379,6 +1384,21 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
         } else if outcome == .failed {
             NSSound.beep()
             onPasteFailed?(item)
+        } else if let info = partialBatchInfo {
+            let copiedOnly = (outcome != .pastedAutomatically)
+            let delay: TimeInterval = copiedOnly ? 0.05 : 0.32
+            pendingNoticeWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.noticeController.showPartialFileNotice(
+                    totalCount: info.totalCount,
+                    pastedCount: info.pastedCount,
+                    missingPaths: info.missingPaths,
+                    copiedOnly: copiedOnly,
+                    near: popupFrame
+                )
+            }
+            pendingNoticeWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
     }
 
@@ -1514,13 +1534,42 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
     }
 
     @objc private func clearUnpinnedClicked() {
-        onBeforeDestructiveClear?()
-        let deleted = historyStore.clearUnpinned()
-        for media in deleted {
-            imageStore.deleteFiles(imageFilename: media.imageFilename, thumbnailFilename: media.thumbnailFilename)
+        let total = historyStore.totalCount()
+        let pinned = historyStore.pinnedCount()
+        let unpinned = max(0, total - pinned)
+        guard unpinned > 0 else {
+            imageStore.purgeTransientCaches(purgeThumbnailsImmediately: true)
+            return
         }
-        imageStore.purgeTransientCaches(purgeThumbnailsImmediately: true)
-        reloadItems(searchQuery: searchField.stringValue)
+
+        hide()
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "确认清空 \(unpinned) 条历史记录？"
+            if pinned > 0 {
+                alert.informativeText = "已收藏的 \(pinned) 条记录将会保留，其余未收藏条目及对应本地图片缓存将被永久删除，此操作不可撤销。"
+            } else {
+                alert.informativeText = "全部历史记录及已保存的本地图片缓存将被永久删除，此操作不可撤销。"
+            }
+            let clearBtn = alert.addButton(withTitle: "清空历史")
+            clearBtn.hasDestructiveAction = true
+            clearBtn.keyEquivalent = ""
+            let cancelBtn = alert.addButton(withTitle: "取消")
+            cancelBtn.keyEquivalent = "\u{1b}"
+
+            if alert.runModal() == .alertFirstButtonReturn {
+                self.onBeforeDestructiveClear?()
+                let deleted = self.historyStore.clearUnpinned()
+                for media in deleted {
+                    self.imageStore.deleteFiles(imageFilename: media.imageFilename, thumbnailFilename: media.thumbnailFilename)
+                }
+                self.imageStore.purgeTransientCaches(purgeThumbnailsImmediately: true)
+            }
+        }
     }
 
     @objc private func preferencesClicked() {

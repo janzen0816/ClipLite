@@ -654,6 +654,6 @@ let partialBatchItem = ClipItem(
     contentHash: "partial_batch_1"
 )
 let batchStatus = PasteService.inspectFileAvailability(for: partialBatchItem)
-check(batchStatus.existing.count == 1 && batchStatus.missingCount == 1, "inspectFileAvailability must detect 1 existing and 1 missing file")
+check(batchStatus.existing.count == 1 && batchStatus.missing.count == 1, "inspectFileAvailability must detect 1 existing and 1 missing file")
 print("PASS: UpdateChecker semver comparison & batch file availability inspection")
 print("ALL SELF-TESTS PASSED!")
