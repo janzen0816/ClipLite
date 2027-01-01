@@ -1,0 +1,547 @@
+import AppKit
+import ClipLiteCore
+import Foundation
+import ImageIO
+import SQLite3
+import UniformTypeIdentifiers
+
+func check(_ condition: Bool, _ message: String) {
+    if !condition {
+        fputs("FAIL: \(message)\n", stderr)
+        exit(1)
+    }
+}
+
+func makeSyntheticPNG(width: Int, height: Int) -> Data {
+    return autoreleasepool {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            fatalError("Failed to create CGContext")
+        }
+        ctx.setFillColor(red: 0.16, green: 0.42, blue: 0.78, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.setFillColor(red: 0.95, green: 0.95, blue: 0.97, alpha: 1.0)
+        ctx.fill(CGRect(x: 200, y: 200, width: width - 400, height: height - 400))
+
+        guard let cgImage = ctx.makeImage() else {
+            fatalError("Failed to create CGImage")
+        }
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
+            fatalError("Failed to create CGImageDestination")
+        }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        guard CGImageDestinationFinalize(dest) else {
+            fatalError("Failed to finalize PNG")
+        }
+        return data as Data
+    }
+}
+
+let tempDir = FileManager.default.temporaryDirectory
+    .appendingPathComponent("ClipLiteSelfTest-\(UUID().uuidString)", isDirectory: true)
+try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+defer { try? FileManager.default.removeItem(at: tempDir) }
+
+// 1. Test HistoryStore
+let store = try HistoryStore(databaseURL: tempDir.appendingPathComponent("test.sqlite"))
+let item1 = ClipItem(kind: .text, title: "Hello World", textContent: "Hello World", contentHash: "h1")
+let item2 = ClipItem(kind: .text, title: "Swift Clipboard", textContent: "Swift Clipboard", contentHash: "h2")
+let item3 = ClipItem(
+    kind: .image,
+    title: "图片 3840×2160",
+    imageFilename: "img3.png",
+    thumbnailFilename: "img3.jpg",
+    imageWidth: 3840,
+    imageHeight: 2160,
+    imageByteSize: 1024,
+    contentHash: "h3"
+)
+
+_ = store.upsert(item1, maxUnpinned: 10)
+_ = store.upsert(item2, maxUnpinned: 10)
+_ = store.upsert(item3, maxUnpinned: 10)
+check(store.totalCount() == 3, "Expected 3 items")
+
+let dupResult = store.upsert(
+    ClipItem(kind: .text, title: "Hello World", textContent: "Hello World", contentHash: "h1"),
+    maxUnpinned: 10
+)
+check(!dupResult.inserted && dupResult.bumpedExisting && store.totalCount() == 3, "Duplicate hash should bump existing item")
+
+check(store.togglePin(id: item2.id), "Favorite toggle should succeed")
+check(store.fetchItems(filter: .all).first?.contentHash == "h1", "All filter should remain chronological (favorites do not crowd top)")
+let favOnly = store.fetchItems(filter: .favorites)
+check(favOnly.count == 1 && favOnly.first?.id == item2.id, "Favorites filter should return only favorited items")
+let imgOnly = store.fetchItems(filter: .image)
+check(imgOnly.count == 1 && imgOnly.first?.contentHash == "h3", "Image filter should return only images")
+let txtOnly = store.fetchItems(filter: .text)
+check(txtOnly.count == 2, "Text filter should return only text items")
+
+let filtered = store.fetchItems(searchQuery: "Hello")
+check(filtered.count == 1 && filtered.first?.contentHash == "h1", "Search filter should match")
+
+let pruned = store.pruneOverflow(maxUnpinned: 1)
+check(store.totalCount() == 2, "Overflow prune should keep 1 favorite + 1 regular")
+check(pruned.count == 1 && pruned.first?.imageFilename == "img3.png", "Prune should return evicted image ref")
+
+_ = store.clearUnpinned()
+check(store.totalCount() == 1 && store.fetchItems(filter: .favorites).first?.id == item2.id, "Clear regular should keep favorites")
+print("PASS: HistoryStore (upsert, dedup, favorites, kind filters, search, overflow prune, clear)")
+
+// 2. Test ImageStore with 15 x 4K screenshots
+let imageStore = try ImageStore(baseDirectory: tempDir)
+let sample4KPNG = makeSyntheticPNG(width: 3840, height: 2160)
+let baselineMB = Double(MemoryMetrics.currentPhysicalFootprintBytes()) / (1024 * 1024)
+
+var savedList: [SavedImageInfo] = []
+for _ in 0..<15 {
+    let id = UUID()
+    guard let saved = imageStore.saveImage(data: sample4KPNG, id: id) else {
+        check(false, "saveImage failed")
+        exit(1)
+    }
+    check(saved.width == 3840 && saved.height == 2160, "Original 4K dimensions preserved")
+    savedList.append(saved)
+}
+
+for saved in savedList {
+    guard let thumb = imageStore.loadThumbnail(
+        thumbnailFilename: saved.thumbnailFilename,
+        fallbackImageFilename: saved.imageFilename
+    ) else {
+        check(false, "loadThumbnail failed")
+        exit(1)
+    }
+    check(max(thumb.size.width, thumb.size.height) <= 65, "Thumbnail must be downsampled")
+
+    guard let preview = imageStore.loadPreviewImage(imageFilename: saved.imageFilename, maxPixelSize: 960) else {
+        check(false, "loadPreviewImage failed")
+        exit(1)
+    }
+    check(max(preview.size.width, preview.size.height) <= 480, "Preview logical size must be downsampled to <= 480pt (960px @2x)")
+}
+
+let peakMB = Double(MemoryMetrics.currentPhysicalFootprintBytes()) / (1024 * 1024)
+
+guard let rawPaste = imageStore.loadOriginalImageData(imageFilename: savedList[0].imageFilename) else {
+    check(false, "loadOriginalImageData failed")
+    exit(1)
+}
+check(rawPaste.data.count == sample4KPNG.count && rawPaste.pasteboardType == .png, "Original PNG bytes preserved losslessly")
+
+imageStore.purgeTransientCaches(purgeThumbnailsImmediately: true)
+check(imageStore.cachedPreviewCount == 0 && imageStore.cachedThumbnailCount == 0, "Transient caches must purge to 0")
+
+let afterPurgeMB = Double(MemoryMetrics.currentPhysicalFootprintBytes()) / (1024 * 1024)
+print(String(
+    format: "PASS: ImageStore 15x4K test | baseline=%.1f MB | peak=%.1f MB | after-purge=%.1f MB",
+    baselineMB, peakMB, afterPurgeMB
+))
+check(afterPurgeMB < 100.0, "Memory after purge should stay well under 100 MB (got \(afterPurgeMB) MB)")
+
+imageStore.deleteAllFiles()
+check(imageStore.diskUsageBytes() == 0, "Disk usage should be 0 after deleteAllFiles")
+
+// 3. Test non-overlapping preview placement on left, center, and right edge
+let screenRect = NSRect(x: 0, y: 0, width: 1440, height: 900)
+let desired = NSSize(width: 400, height: 320)
+for anchorX in [CGFloat(8), 300, 535, 900, 1062] {
+    let anchor = NSRect(x: anchorX, y: 240, width: 370, height: 420)
+    let previewRect = PreviewPanelController.computeNonOverlappingFrame(
+        desiredSize: desired,
+        beside: anchor,
+        in: screenRect
+    )
+    check(!previewRect.intersects(anchor), "Preview \(previewRect) must never overlap popup \(anchor)")
+    check(screenRect.contains(previewRect), "Preview \(previewRect) must stay inside screen \(screenRect)")
+}
+print("PASS: PreviewPanel non-overlapping geometry across all screen positions")
+
+// 4. Test HTML rich-text persistence + NSPasteboardItem round-trip (isolated unique pasteboard)
+let wechatHTML = """
+<section id="wechat-content" style="font-size: 15px; color: #2f2a26;">
+  <p style="font-size: 19px; font-weight: 700; color: #4a2416;">写给牵挂子女的父母：过年聊几句安心的话</p>
+</section>
+"""
+let wechatPlain = "写给牵挂子女的父母：过年聊几句安心的话"
+let richItem = ClipItem(
+    kind: .text,
+    title: wechatPlain,
+    textContent: wechatPlain,
+    htmlContent: wechatHTML,
+    contentHash: "rich_wechat_1"
+)
+_ = store.upsert(richItem, maxUnpinned: 10)
+let fetchedRichSummary = store.fetchItems(searchQuery: "过年聊几句").first
+check(fetchedRichSummary != nil, "Rich HTML item should be stored and searchable")
+check(fetchedRichSummary?.hasHTML == true, "Summary row must carry hasHTML flag")
+check(fetchedRichSummary?.htmlContent == nil, "Summary row must NOT hydrate full HTML blob in list fetch")
+
+let fetchedRich = store.fetchFullItem(id: fetchedRichSummary!.id)
+check(fetchedRich != nil, "fetchFullItem should hydrate full rich item on demand")
+check(fetchedRich?.htmlContent == wechatHTML, "Stored HTML markup must match exactly")
+
+guard let richPBItem = PasteService.buildTextPasteboardItem(for: fetchedRich!, stripFormatting: false) else {
+    check(false, "Building rich HTML NSPasteboardItem should succeed")
+    exit(1)
+}
+let restoredHTMLData = richPBItem.data(forType: .html)
+let restoredHTML = restoredHTMLData.flatMap { String(data: $0, encoding: .utf8) }
+let restoredPlain = richPBItem.string(forType: .string)
+check(richPBItem.types.first == .html, "public.html should be declared first on NSPasteboardItem")
+check(restoredHTML != nil && restoredHTML!.contains("charset=\"utf-8\""), "Restored HTML must include UTF-8 charset")
+check(restoredHTML!.contains("color: #4a2416"), "Restored HTML must keep inline styles")
+check(restoredHTML!.contains("写给牵挂子女的父母"), "Restored HTML must preserve Chinese text")
+check(restoredPlain == wechatPlain, "Restored plain text fallback must match")
+
+guard let plainPBItem = PasteService.buildTextPasteboardItem(for: fetchedRich!, stripFormatting: true) else {
+    check(false, "Building plain-only NSPasteboardItem should succeed")
+    exit(1)
+}
+check(plainPBItem.data(forType: .html) == nil, "Plain-text mode must strip public.html")
+check(plainPBItem.string(forType: .string) == wechatPlain, "Plain-text mode must preserve text")
+print("PASS: HTML rich-text persistence, UTF-8 NSPasteboardItem flavors, and stripFormatting toggle")
+
+// 5. Verify >30 pinned items never crowd out new unpinned items in fetchItems
+let pinStore = try HistoryStore(databaseURL: tempDir.appendingPathComponent("pin-test.sqlite"))
+for i in 0..<35 {
+    let p = ClipItem(kind: .text, title: "Pinned \(i)", textContent: "Pinned \(i)", contentHash: "p\(i)", isPinned: true)
+    _ = pinStore.upsert(p, maxUnpinned: 10)
+}
+let fresh = ClipItem(kind: .text, title: "Brand New Unpinned", textContent: "Brand New Unpinned", contentHash: "fresh1", isPinned: false)
+_ = pinStore.upsert(fresh, maxUnpinned: 10)
+let allVisible = pinStore.fetchItems(unpinnedLimit: 10)
+check(allVisible.count == 36, "Expected all 35 pinned + 1 unpinned (got \(allVisible.count))")
+check(allVisible.contains(where: { $0.contentHash == "fresh1" }), "New unpinned item must remain visible even with 35 pinned items")
+print("PASS: Pinned overflow visibility (>30 pinned items still shows new unpinned items)")
+
+// 6. Test PasteService: failure must never clobber existing pasteboard, and Cmd+V guards must block stale/mismatched sends
+final class MockPasteboard: PasteboardWriting {
+    var changeCount: Int = 10
+    var lastText: String? = "Original Clipboard Text"
+    var lastData: Data?
+
+    @discardableResult
+    func clearContents() -> Int {
+        changeCount += 1
+        lastText = nil
+        lastData = nil
+        return changeCount
+    }
+
+    @discardableResult
+    func writeObjects(_ objects: [NSPasteboardWriting]) -> Bool {
+        if let pbItem = objects.first as? NSPasteboardItem {
+            lastText = pbItem.string(forType: .string)
+            return true
+        }
+        if !objects.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    func setData(_ data: Data?, forType dataType: NSPasteboard.PasteboardType) -> Bool {
+        lastData = data
+        return data != nil
+    }
+}
+
+let testDefaults = UserDefaults(suiteName: "dev.cliplite.selftest.\(UUID().uuidString)")!
+let testSettings = AppSettings(defaults: testDefaults)
+testSettings.autoPaste = true
+let mockPB = MockPasteboard()
+var mockFrontPID: pid_t? = 4242
+var cmdVCount = 0
+
+let pasteTestStore = try HistoryStore(databaseURL: tempDir.appendingPathComponent("paste-test.sqlite"))
+let pasteTestImageStore = try ImageStore(baseDirectory: tempDir.appendingPathComponent("paste-img", isDirectory: true))
+let pasteMonitor = ClipboardMonitor(historyStore: pasteTestStore, imageStore: pasteTestImageStore, settings: testSettings)
+let pasteService = PasteService(
+    imageStore: pasteTestImageStore,
+    historyStore: pasteTestStore,
+    monitor: pasteMonitor,
+    settings: testSettings,
+    pasteboardProvider: { mockPB },
+    frontmostPIDProvider: { mockFrontPID },
+    accessibilityChecker: { true },
+    commandVSender: { cmdVCount += 1 }
+)
+
+// 6a. Missing image file must fail WITHOUT clearing existing clipboard or sending Cmd+V
+let missingImg = ClipItem(
+    kind: .image,
+    title: "Missing Image",
+    imageFilename: "does-not-exist.png",
+    thumbnailFilename: "does-not-exist.jpg",
+    contentHash: "missing_img"
+)
+let missingOutcome = pasteService.selectAndPaste(item: missingImg, targetPID: 4242, activateTarget: { true })
+check(missingOutcome == .failed, "Missing image should return .failed")
+check(mockPB.lastText == "Original Clipboard Text", "Failed paste must NOT clear existing clipboard text")
+check(mockPB.changeCount == 10, "Failed paste must NOT bump pasteboard changeCount")
+
+// 6b. Empty file list must fail WITHOUT clearing clipboard
+let emptyFileItem = ClipItem(kind: .file, title: "Empty", filePaths: [], contentHash: "empty_file")
+check(pasteService.selectAndPaste(item: emptyFileItem, targetPID: 4242, activateTarget: { true }) == .failed, "Empty files must fail")
+check(mockPB.lastText == "Original Clipboard Text" && mockPB.changeCount == 10, "Empty file failure must preserve clipboard")
+
+// 6c. Nil target PID must copy without sending Cmd+V
+let goodItem = ClipItem(kind: .text, title: "Valid Item", textContent: "Valid Item", contentHash: "valid_1")
+_ = pasteTestStore.upsert(goodItem, maxUnpinned: 10)
+let noTargetOutcome = pasteService.selectAndPaste(item: goodItem, targetPID: nil, activateTarget: { false })
+check(noTargetOutcome == .copiedOnlyNoTarget, "Nil target must return .copiedOnlyNoTarget")
+check(mockPB.lastText == "Valid Item", "Clipboard should receive valid item")
+
+// 6d. Frontmost app switches away before settle delay completes -> must NOT send Cmd+V
+mockFrontPID = 4242
+let switchOutcome = pasteService.selectAndPaste(item: goodItem, targetPID: 4242, activateTarget: { true })
+check(switchOutcome == .pastedAutomatically, "Should schedule paste")
+mockFrontPID = 9999 // User switched to another app during 25ms settle!
+RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+check(cmdVCount == 0, "Must NOT send Cmd+V if frontmost app changed during settle (got \(cmdVCount))")
+
+// 6e. External clipboard write during settle delay -> must NOT send Cmd+V
+mockFrontPID = 4242
+_ = pasteService.selectAndPaste(item: goodItem, targetPID: 4242, activateTarget: { true })
+mockPB.changeCount += 1 // External copy happened before Cmd+V!
+RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+check(cmdVCount == 0, "Must NOT send Cmd+V if clipboard changed during settle (got \(cmdVCount))")
+
+// 6f. Two rapid selections -> superseded operation must cancel, Cmd+V sent exactly once
+mockFrontPID = 4242
+let goodItem2 = ClipItem(kind: .text, title: "Second Item", textContent: "Second Item", contentHash: "valid_2")
+_ = pasteTestStore.upsert(goodItem2, maxUnpinned: 10)
+_ = pasteService.selectAndPaste(item: goodItem, targetPID: 4242, activateTarget: { true })
+_ = pasteService.selectAndPaste(item: goodItem2, targetPID: 4242, activateTarget: { true })
+RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+check(cmdVCount == 1 && mockPB.lastText == "Second Item", "Rapid double selection should send Cmd+V once for latest item (got \(cmdVCount))")
+print("PASS: PasteService safety (failure preserves clipboard, frontmost/changeCount/supersede guards)")
+
+// 7. Test SQLite transaction & lock safety (locked DB must never return media refs to delete)
+let lockDBURL = tempDir.appendingPathComponent("lock-test.sqlite")
+let lockStore = try HistoryStore(databaseURL: lockDBURL)
+let lockedImgItem = ClipItem(
+    kind: .image,
+    title: "Locked Img",
+    imageFilename: "locked.png",
+    thumbnailFilename: "locked.jpg",
+    contentHash: "locked_h1"
+)
+let insRes = lockStore.upsert(lockedImgItem, maxUnpinned: 10)
+check(insRes.inserted && lockStore.totalCount() == 1, "Initial locked-test insert must succeed")
+
+var blockerDB: OpaquePointer?
+check(sqlite3_open_v2(lockDBURL.path, &blockerDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, "Open second SQLite connection")
+check(sqlite3_exec(blockerDB, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK, "Acquire write lock on second connection")
+
+let blockedClear = lockStore.clearAll()
+check(blockedClear.isEmpty, "Locked clearAll must return NO media refs to delete")
+check(lockStore.totalCount() == 1, "Locked clearAll must leave DB row intact")
+
+let blockedInsert = lockStore.upsert(
+    ClipItem(kind: .image, title: "Blocked Insert", imageFilename: "new.png", contentHash: "locked_h2"),
+    maxUnpinned: 10
+)
+check(!blockedInsert.inserted && !blockedInsert.bumpedExisting, "Locked insert must report inserted=false")
+
+check(sqlite3_exec(blockerDB, "ROLLBACK;", nil, nil, nil) == SQLITE_OK, "Release write lock")
+sqlite3_close(blockerDB)
+
+let realClear = lockStore.clearAll()
+check(realClear.count == 1 && realClear.first?.imageFilename == "locked.png", "Unlocked clearAll must return committed media ref")
+check(lockStore.totalCount() == 0, "Unlocked clearAll must delete DB row")
+print("PASS: SQLite transaction & lock safety (no premature image deletion on DB write failure)")
+
+// 8. Test unpin immediate prune + embedded NUL byte round-trip
+let edgeStore = try HistoryStore(databaseURL: tempDir.appendingPathComponent("edge-test.sqlite"))
+let pinnedItem = ClipItem(
+    kind: .text,
+    title: "Pinned Old",
+    textContent: "Pinned Old",
+    contentHash: "edge_pin",
+    isPinned: true,
+    createdAt: Date(timeIntervalSince1970: 100),
+    lastUsedAt: Date(timeIntervalSince1970: 100)
+)
+_ = edgeStore.upsert(pinnedItem, maxUnpinned: 10)
+for i in 0..<10 {
+    let u = ClipItem(
+        kind: .text,
+        title: "Unpinned \(i)",
+        textContent: "Unpinned \(i)",
+        contentHash: "edge_u_\(i)",
+        isPinned: false,
+        createdAt: Date(timeIntervalSince1970: 200 + Double(i)),
+        lastUsedAt: Date(timeIntervalSince1970: 200 + Double(i))
+    )
+    _ = edgeStore.upsert(u, maxUnpinned: 10)
+}
+check(edgeStore.totalCount() == 11, "Expected 1 pinned + 10 unpinned")
+let unpinResult = edgeStore.togglePin(id: pinnedItem.id, maxUnpinned: 10)
+check(unpinResult.succeeded && edgeStore.totalCount() == 10, "Unpinning must immediately prune overflow back to 10 (got \(edgeStore.totalCount()))")
+check(edgeStore.fetchItems(searchQuery: "Pinned Old").isEmpty, "Evicted oldest unpinned item must not linger in search")
+
+let nulText = "abc\0def"
+let nulItem = ClipItem(kind: .text, title: "NUL Test", textContent: nulText, contentHash: "nul_1")
+_ = edgeStore.upsert(nulItem, maxUnpinned: 20)
+let nulLoaded = edgeStore.fetchFullItem(id: nulItem.id)
+check(nulLoaded?.textContent == nulText && nulLoaded?.textContent?.utf8.count == 7, "Embedded NUL byte text must survive round-trip intact")
+print("PASS: Unpin immediate prune & embedded NUL-byte UTF-8 round-trip")
+
+// 9. Test HTML-only full plain text, RTF-only capture, and 4.8 MB title performance
+let longChinese = String(repeating: "剪贴板测试文字内容，", count: 50) // 500 Chinese chars
+let htmlOnlyData = "<p>\(longChinese)</p><div>第二段 &amp; &lt;tag&gt;</div>".data(using: .utf8)!
+guard let htmlPrepared = ClipboardMonitor.prepareTextCapture(rawText: nil, htmlData: htmlOnlyData, rtfData: nil) else {
+    check(false, "HTML-only capture must succeed")
+    exit(1)
+}
+check(htmlPrepared.text.contains(longChinese), "HTML-only textContent must preserve full 500 chars without truncation")
+check(htmlPrepared.text.contains("第二段 & <tag>"), "HTML-only textContent must preserve line & decode entities")
+check(!htmlPrepared.text.hasSuffix("…"), "Ellipsis must only appear in previewTitle, not textContent")
+check(htmlPrepared.previewTitle.hasSuffix("…") && htmlPrepared.previewTitle.count == 121, "previewTitle must be truncated to 120 chars + ellipsis")
+
+let rtfSource = NSAttributedString(string: "仅包含RTF格式的正文\n保留第二行内容")
+let rtfBytes = try rtfSource.data(
+    from: NSRange(location: 0, length: rtfSource.length),
+    documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
+)
+guard let rtfPrepared = ClipboardMonitor.prepareTextCapture(rawText: nil, htmlData: nil, rtfData: rtfBytes) else {
+    check(false, "RTF-only capture must succeed")
+    exit(1)
+}
+check(rtfPrepared.text.contains("仅包含RTF格式的正文") && rtfPrepared.text.contains("保留第二行内容"), "RTF-only capture must extract full text")
+check(rtfPrepared.rtfData == rtfBytes, "RTF-only capture must preserve original RTF data")
+
+let huge4_8MB = String(repeating: "Hello   world\tfrom   ClipLite\n", count: 160_000) // ~4.8 MB
+let t0 = CFAbsoluteTimeGetCurrent()
+let hugeTitle = ClipboardMonitor.makeTitle(from: huge4_8MB)
+let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+check(hugeTitle.hasPrefix("Hello world from ClipLite") && hugeTitle.hasSuffix("…"), "Huge text title must collapse whitespace and truncate cleanly")
+check(elapsedMs < 20.0, "4.8 MB makeTitle must finish in <20ms (got \(elapsedMs) ms)")
+print(String(format: "PASS: Rich-text-only capture (HTML/RTF) & 4.8 MB title speed (%.3f ms)", elapsedMs))
+
+// 10. Test consistent preview side (never jumping left/right between text and wide image at the same anchor)
+let mbpScreen = NSRect(x: 0, y: 0, width: 1512, height: 950)
+let slightlyRightAnchor = NSRect(x: 710, y: 260, width: 370, height: 340)
+let textPreviewFrame = PreviewPanelController.computeNonOverlappingFrame(
+    desiredSize: NSSize(width: 360, height: 340),
+    beside: slightlyRightAnchor,
+    in: mbpScreen,
+    preserveHeight: true
+)
+let wideImgPreviewFrame = PreviewPanelController.computeNonOverlappingFrame(
+    desiredSize: NSSize(width: 580, height: 430),
+    beside: slightlyRightAnchor,
+    in: mbpScreen,
+    preserveHeight: false
+)
+let textOnRight = textPreviewFrame.minX >= slightlyRightAnchor.maxX
+let wideOnRight = wideImgPreviewFrame.minX >= slightlyRightAnchor.maxX
+check(textOnRight == wideOnRight, "Text and wide image previews must stay on the SAME side for a given popup position")
+check(!textPreviewFrame.intersects(slightlyRightAnchor) && !wideImgPreviewFrame.intersects(slightlyRightAnchor), "Previews must not overlap popup")
+
+let centeredAnchor = NSRect(x: 571, y: 260, width: 370, height: 340)
+let centeredText = PreviewPanelController.computeNonOverlappingFrame(
+    desiredSize: NSSize(width: 360, height: 340),
+    beside: centeredAnchor,
+    in: mbpScreen,
+    preserveHeight: true
+)
+let centeredWide = PreviewPanelController.computeNonOverlappingFrame(
+    desiredSize: NSSize(width: 580, height: 430),
+    beside: centeredAnchor,
+    in: mbpScreen,
+    preserveHeight: false
+)
+check(centeredText.minX >= centeredAnchor.maxX && centeredWide.minX >= centeredAnchor.maxX, "Centered popup should consistently place both previews on the right")
+
+// 11. Test Universal Clipboard ephemeral image detection & deleted-file paste protection
+let universalJPEG = URL(fileURLWithPath: "/Users/Apple/Library/Group Containers/group.com.apple.coreservices.useractivityd/shared-pasteboard/items/36585F6E/IMG_4207.jpeg")
+let universalPNG = URL(fileURLWithPath: "/Users/Apple/Library/Group Containers/group.com.apple.coreservices.useractivityd/shared-pasteboard/items/36585F6E/IMG_4206.png")
+let universalHEIC = URL(fileURLWithPath: "/Users/Apple/Library/Group Containers/group.com.apple.coreservices.useractivityd/shared-pasteboard/items/36585F6E/IMG_4208.heic")
+let universalPDF = URL(fileURLWithPath: "/Users/Apple/Library/Group Containers/group.com.apple.coreservices.useractivityd/shared-pasteboard/items/36585F6E/doc.pdf")
+let normalFinderJPEG = URL(fileURLWithPath: "/Users/Apple/Desktop/IMG_4207.jpeg")
+
+check(ClipboardMonitor.isEphemeralImageFileURL(universalJPEG), "Universal Clipboard JPEG must be detected as ephemeral image")
+check(ClipboardMonitor.isEphemeralImageFileURL(universalPNG), "Universal Clipboard PNG must be detected as ephemeral image")
+check(ClipboardMonitor.isEphemeralImageFileURL(universalHEIC), "Universal Clipboard HEIC must be detected as ephemeral image")
+check(!ClipboardMonitor.isEphemeralImageFileURL(universalPDF), "Non-image Universal Clipboard file must remain a file")
+check(!ClipboardMonitor.isEphemeralImageFileURL(normalFinderJPEG), "Regular Finder image file must remain a file")
+
+let deadFileItem = ClipItem(kind: .file, title: "IMG_4207.jpeg", filePaths: [universalJPEG.path], contentHash: "dead_uc_file")
+let prevChangeCount = mockPB.changeCount
+let prevPBText = mockPB.lastText
+check(pasteService.selectAndPaste(item: deadFileItem, targetPID: 4242, activateTarget: { true }) == .failed, "Deleted file path must return .failed")
+check(mockPB.changeCount == prevChangeCount && mockPB.lastText == prevPBText, "Deleted file failure must preserve current clipboard")
+print("PASS: Consistent preview side & Universal Clipboard ephemeral image handling")
+
+// 12. Test shortcut modifier guard & type-first primary image classification
+check(!ShortcutRecorderView.isValidShortcutModifiers([]), "Bare key without modifiers must be rejected")
+check(!ShortcutRecorderView.isValidShortcutModifiers(.shift), "Shift-only shortcut must be rejected")
+check(ShortcutRecorderView.isValidShortcutModifiers(.control), "Control shortcut must be accepted")
+check(ShortcutRecorderView.isValidShortcutModifiers([.command, .shift]), "Cmd+Shift shortcut must be accepted")
+
+check(
+    !ClipboardMonitor.shouldCaptureAsPrimaryImage(
+        declaredTypes: [.rtf, .string, .tiff],
+        rawText: "Word/Excel cells",
+        saveImages: true
+    ),
+    "RTF + plain text + promised TIFF must NOT be classified as primary image"
+)
+check(
+    ClipboardMonitor.shouldCaptureAsPrimaryImage(
+        declaredTypes: [.png, .tiff],
+        rawText: nil,
+        saveImages: true
+    ),
+    "Pure screenshot PNG/TIFF must be classified as primary image"
+)
+check(
+    ClipboardMonitor.shouldCaptureAsPrimaryImage(
+        declaredTypes: [.png, .string],
+        rawText: "https://example.com/photo.png",
+        saveImages: true
+    ),
+    "Browser Copy Image (PNG + image URL) must be classified as primary image"
+)
+check(
+    !ClipboardMonitor.shouldCaptureAsPrimaryImage(
+        declaredTypes: [.png],
+        rawText: nil,
+        saveImages: false
+    ),
+    "Image capture must respect saveImages=false"
+)
+print("PASS: Shortcut modifier guard & metadata-first pasteboard image classification")
+
+// 13. Test lightweight file preview metadata (size, modification date, missing file)
+let sampleFileURL = tempDir.appendingPathComponent("sample-clip.txt")
+try Data(repeating: 0x41, count: 2048).write(to: sampleFileURL)
+let singleFilePreview = PreviewPanelController.buildFilePreview(
+    paths: [sampleFileURL.path],
+    copiedRelativeTime: "刚刚"
+)
+let singleBody = singleFilePreview.attributedBody.string
+check(singleBody.contains("sample-clip.txt"), "File preview must show filename")
+check(singleBody.contains("大小：") && singleBody.contains("修改时间："), "File preview must show size and modification time")
+check(singleFilePreview.metaLine.contains("修改于"), "File preview footer must show modification time")
+
+let missingPreview = PreviewPanelController.buildFilePreview(
+    paths: [tempDir.appendingPathComponent("missing-file.mp4").path],
+    copiedRelativeTime: "刚刚"
+)
+check(missingPreview.attributedBody.string.contains("已被移动或删除"), "Missing file preview must indicate deleted/moved status")
+print("PASS: Lightweight file preview metadata (size, modification time, missing guard)")
+print("ALL SELF-TESTS PASSED!")
