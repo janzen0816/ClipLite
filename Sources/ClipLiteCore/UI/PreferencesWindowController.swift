@@ -245,7 +245,7 @@ public final class PreferencesWindowController: NSWindowController, NSTextFieldD
             ),
             makeCardRow(
                 title: "侧边预览窗",
-                subtitle: "悬停或选中条目时在旁侧展示文本、图片或文件预览",
+                subtitle: "悬停或选中条目时在旁侧展示文本、图片或访达项目预览",
                 trailingView: showPreviewSwitch
             ),
             makeCardRow(

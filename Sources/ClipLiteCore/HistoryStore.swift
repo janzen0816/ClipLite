@@ -183,7 +183,13 @@ public final class HistoryStore {
             case .text:
                 clauses.append("kind = \(ClipItemKind.text.rawValue)")
             case .image:
-                clauses.append("kind = \(ClipItemKind.image.rawValue)")
+                let extClauses = ClipItem.imageFileExtensions
+                    .sorted()
+                    .map { "LOWER(COALESCE(text_content, '')) LIKE '%.\($0)'" }
+                    .joined(separator: " OR ")
+                clauses.append(
+                    "(kind = \(ClipItemKind.image.rawValue) OR (kind = \(ClipItemKind.file.rawValue) AND INSTR(COALESCE(text_content, ''), CHAR(10)) = 0 AND (\(extClauses))))"
+                )
             case .file:
                 clauses.append("kind = \(ClipItemKind.file.rawValue)")
             }

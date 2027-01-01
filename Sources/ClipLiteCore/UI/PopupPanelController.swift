@@ -220,7 +220,25 @@ private final class ClipItemCellView: NSTableCellView {
     }
 
     func configure(item: ClipItem, rowIndex: Int, imageStore: ImageStore) {
-        titleLabel.stringValue = Self.normalizeDisplayTitle(item.title)
+        let displayTitle: String
+        switch item.kind {
+        case .image:
+            if let dims = item.formattedImageDimensions {
+                displayTitle = "\(item.imageFormatLabel) · \(dims)"
+            } else {
+                displayTitle = item.imageFormatLabel
+            }
+        case .file:
+            if item.isSingleImageFile, let dims = item.formattedImageDimensions {
+                let filename = URL(fileURLWithPath: item.filePaths[0]).lastPathComponent
+                displayTitle = "\(filename) · \(dims)"
+            } else {
+                displayTitle = Self.normalizeDisplayTitle(item.title)
+            }
+        case .text:
+            displayTitle = Self.normalizeDisplayTitle(item.title)
+        }
+        titleLabel.stringValue = displayTitle
         pinImageView.isHidden = !item.isPinned
         shortcutLabel.stringValue = rowIndex < 9 ? "⌘\(rowIndex + 1)" : ""
 
@@ -257,14 +275,10 @@ private final class ClipItemCellView: NSTableCellView {
             badgeBox.isHidden = false
             symbolImageView.isHidden = false
             symbolImageView.symbolConfiguration = .init(pointSize: 12.5, weight: .medium)
-            if item.hasHTML {
+            if item.hasRichFormatting {
                 badgeBox.fillColor = NSColor.systemBlue.withAlphaComponent(0.13)
-                symbolImageView.image = NSImage(systemSymbolName: "doc.richtext", accessibilityDescription: "HTML 富文本")
-                symbolImageView.contentTintColor = .systemBlue
-            } else if item.hasRTF {
-                badgeBox.fillColor = NSColor.systemTeal.withAlphaComponent(0.13)
                 symbolImageView.image = NSImage(systemSymbolName: "doc.richtext", accessibilityDescription: "富文本")
-                symbolImageView.contentTintColor = .systemTeal
+                symbolImageView.contentTintColor = .systemBlue
             } else {
                 badgeBox.fillColor = NSColor.labelColor.withAlphaComponent(0.06)
                 symbolImageView.image = NSImage(systemSymbolName: "text.alignleft", accessibilityDescription: nil)
@@ -1105,7 +1119,7 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
                 case .favorites: emptyLabel.stringValue = "暂无收藏条目（按 ⌥S 收藏）"
                 case .text: emptyLabel.stringValue = "暂无文本记录"
                 case .image: emptyLabel.stringValue = "暂无图片记录"
-                case .file: emptyLabel.stringValue = "暂无文件记录"
+                case .file: emptyLabel.stringValue = "暂无访达记录"
                 }
             }
         }
@@ -1412,11 +1426,30 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
             menu.addItem(withTitle: altTitle, action: #selector(contextPasteAlternateFormat), keyEquivalent: "").target = self
         }
         menu.addItem(withTitle: "仅复制到剪贴板", action: #selector(contextCopyOnly), keyEquivalent: "").target = self
+        if !revealableURLs(for: item).isEmpty {
+            menu.addItem(withTitle: "打开所在文件夹", action: #selector(contextRevealInFolder), keyEquivalent: "").target = self
+        }
         menu.addItem(.separator())
         menu.addItem(withTitle: item.isPinned ? "取消收藏 (⌥S)" : "收藏 (⌥S)", action: #selector(contextTogglePin), keyEquivalent: "").target = self
         menu.addItem(withTitle: "删除 (⌥⌫)", action: #selector(contextDelete), keyEquivalent: "").target = self
 
         NSMenu.popUpContextMenu(menu, with: event, for: tableView)
+    }
+
+    private func revealableURLs(for item: ClipItem) -> [URL] {
+        let fm = FileManager.default
+        switch item.kind {
+        case .file:
+            return item.filePaths
+                .filter { fm.fileExists(atPath: $0) }
+                .map { URL(fileURLWithPath: $0) }
+        case .image:
+            guard let filename = item.imageFilename else { return [] }
+            let url = imageStore.imagesDirectory.appendingPathComponent(filename)
+            return fm.fileExists(atPath: url.path) ? [url] : []
+        case .text:
+            return []
+        }
     }
 
     private func currentRowForContextMenuItem() -> Int? {
@@ -1437,6 +1470,17 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
     @objc private func contextCopyOnly() {
         guard let row = currentRowForContextMenuItem() else { return }
         pasteItem(at: row, forceCopyOnly: true)
+    }
+
+    @objc private func contextRevealInFolder() {
+        guard let row = currentRowForContextMenuItem() else { return }
+        let urls = revealableURLs(for: items[row])
+        guard !urls.isEmpty else {
+            NSSound.beep()
+            return
+        }
+        hide()
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
     }
 
     @objc private func contextTogglePin() {

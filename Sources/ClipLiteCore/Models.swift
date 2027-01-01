@@ -22,7 +22,7 @@ public enum HistoryFilter: Int, CaseIterable, Sendable {
         case .all: return "全部"
         case .text: return "文本"
         case .image: return "图片"
-        case .file: return "文件"
+        case .file: return "访达"
         case .favorites: return "收藏"
         }
     }
@@ -131,10 +131,41 @@ public struct ClipItem: Identifiable, Equatable, Sendable {
         hasHTML || hasRTF || htmlContent != nil || rtfData != nil
     }
 
+    public static let imageFileExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "heic", "heif", "webp", "tiff", "tif", "gif", "bmp"
+    ]
+
+    public static func isImageFilePath(_ path: String) -> Bool {
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        return !ext.isEmpty && imageFileExtensions.contains(ext)
+    }
+
+    public var isSingleImageFile: Bool {
+        kind == .file && filePaths.count == 1 && Self.isImageFilePath(filePaths[0])
+    }
+
+    public var formattedImageDimensions: String? {
+        guard imageWidth > 0 && imageHeight > 0 else { return nil }
+        return "\(imageWidth)×\(imageHeight)"
+    }
+
+    public var imageFormatLabel: String {
+        guard let ext = imageFilename.map({ URL(fileURLWithPath: $0).pathExtension.lowercased() }), !ext.isEmpty else {
+            return "图片"
+        }
+        switch ext {
+        case "png": return "PNG 图片"
+        case "jpg", "jpeg": return "JPG 图片"
+        case "webp": return "WebP 图片"
+        case "gif": return "GIF 图片"
+        default: return "\(ext.uppercased()) 图片"
+        }
+    }
+
     public var formattedImageMeta: String {
         let sizeText = ByteCountFormatter.string(fromByteCount: Int64(imageByteSize), countStyle: .file)
-        if imageWidth > 0 && imageHeight > 0 {
-            return "\(imageWidth)×\(imageHeight) · \(sizeText)"
+        if let dims = formattedImageDimensions {
+            return "\(dims) · \(sizeText)"
         }
         return sizeText
     }

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import QuickLookThumbnailing
 
 private final class PreviewBorderBox: NSBox {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -12,13 +13,22 @@ public final class PreviewPanelController {
     private let panel: NSPanel
     private let effectView: NSVisualEffectView
     private let imageView: NSImageView
+    private let fileCoverContainer: NSBox
+    private let fileCoverImageView: NSImageView
     private let textScrollView: NSScrollView
     private let textView: NSTextView
     private let metaLabel: NSTextField
+    private let textTopToEffectConstraint: NSLayoutConstraint
+    private let textTopToCoverConstraint: NSLayoutConstraint
+    private let textFixedHeightConstraint: NSLayoutConstraint
 
     private let imageStore: ImageStore
     private let historyStore: HistoryStore
+    private let stateLock = NSLock()
     private var currentItemID: UUID?
+    private var currentAnchorFrame: NSRect = .zero
+    private var previewGeneration: UInt64 = 0
+    private var activeQLRequest: QLThumbnailGenerator.Request?
     private let previewLoadQueue = DispatchQueue(label: "dev.cliplite.preview.load", qos: .userInteractive)
 
     public init(imageStore: ImageStore, historyStore: HistoryStore) {
@@ -70,6 +80,39 @@ public final class PreviewPanelController {
         imgView.layer?.masksToBounds = true
         self.imageView = imgView
 
+        let coverBox = NSBox()
+        coverBox.boxType = .custom
+        coverBox.isTransparent = false
+        coverBox.cornerRadius = 8
+        coverBox.fillColor = NSColor.labelColor.withAlphaComponent(0.035)
+        coverBox.borderWidth = 0.5
+        coverBox.borderColor = NSColor.labelColor.withAlphaComponent(0.08)
+        coverBox.contentViewMargins = .zero
+        coverBox.translatesAutoresizingMaskIntoConstraints = false
+        coverBox.isHidden = true
+        self.fileCoverContainer = coverBox
+
+        let coverImg = NSImageView()
+        coverImg.imageScaling = .scaleProportionallyDown
+        coverImg.imageAlignment = .alignCenter
+        coverImg.translatesAutoresizingMaskIntoConstraints = false
+        coverImg.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        coverImg.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        coverImg.wantsLayer = true
+        coverImg.layer?.cornerRadius = 5
+        coverImg.layer?.masksToBounds = true
+        self.fileCoverImageView = coverImg
+
+        if let coverContent = coverBox.contentView {
+            coverContent.addSubview(coverImg)
+            NSLayoutConstraint.activate([
+                coverImg.topAnchor.constraint(equalTo: coverContent.topAnchor, constant: 6),
+                coverImg.leadingAnchor.constraint(equalTo: coverContent.leadingAnchor, constant: 6),
+                coverImg.trailingAnchor.constraint(equalTo: coverContent.trailingAnchor, constant: -6),
+                coverImg.bottomAnchor.constraint(equalTo: coverContent.bottomAnchor, constant: -6)
+            ])
+        }
+
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = false
@@ -102,17 +145,25 @@ public final class PreviewPanelController {
         metaDivider.translatesAutoresizingMaskIntoConstraints = false
 
         let meta = NSTextField(labelWithString: "")
-        meta.font = .systemFont(ofSize: 11)
-        meta.textColor = .secondaryLabelColor
+        meta.font = .systemFont(ofSize: 11.5)
+        meta.textColor = NSColor.labelColor.withAlphaComponent(0.82)
         meta.lineBreakMode = .byTruncatingTail
         meta.translatesAutoresizingMaskIntoConstraints = false
         self.metaLabel = meta
 
         effect.addSubview(imgView)
+        effect.addSubview(coverBox)
         effect.addSubview(scroll)
         effect.addSubview(metaDivider)
         effect.addSubview(meta)
         effect.addSubview(borderBox)
+
+        let topToEffect = scroll.topAnchor.constraint(equalTo: effect.topAnchor, constant: 8)
+        let topToCover = scroll.topAnchor.constraint(equalTo: coverBox.bottomAnchor, constant: 6)
+        let textCompactHeight = scroll.heightAnchor.constraint(equalToConstant: 74)
+        self.textTopToEffectConstraint = topToEffect
+        self.textTopToCoverConstraint = topToCover
+        self.textFixedHeightConstraint = textCompactHeight
 
         NSLayoutConstraint.activate([
             borderBox.topAnchor.constraint(equalTo: effect.topAnchor),
@@ -125,7 +176,11 @@ public final class PreviewPanelController {
             imgView.trailingAnchor.constraint(equalTo: effect.trailingAnchor, constant: -10),
             imgView.bottomAnchor.constraint(equalTo: metaDivider.topAnchor, constant: -8),
 
-            scroll.topAnchor.constraint(equalTo: effect.topAnchor, constant: 8),
+            coverBox.topAnchor.constraint(equalTo: effect.topAnchor, constant: 10),
+            coverBox.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 10),
+            coverBox.trailingAnchor.constraint(equalTo: effect.trailingAnchor, constant: -10),
+
+            topToEffect,
             scroll.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 10),
             scroll.trailingAnchor.constraint(equalTo: effect.trailingAnchor, constant: -8),
             scroll.bottomAnchor.constraint(equalTo: metaDivider.topAnchor, constant: -6),
@@ -145,7 +200,12 @@ public final class PreviewPanelController {
     }
 
     public func showPreview(for item: ClipItem, beside anchorFrame: NSRect) {
+        cancelActiveQLRequest()
         currentItemID = item.id
+        currentAnchorFrame = anchorFrame
+        let expectedGen = bumpPreviewGeneration()
+        fileCoverImageView.image = nil
+        setFileCoverVisible(false)
 
         switch item.kind {
         case .image:
@@ -163,7 +223,7 @@ public final class PreviewPanelController {
                 maxHeight: anchorFrame.height
             )
             positionPanel(size: targetSize, beside: anchorFrame, matchAnchorHeight: false)
-            metaLabel.stringValue = "\(item.formattedImageMeta) · \(Self.relativeTimeString(from: item.lastUsedAt))"
+            metaLabel.stringValue = "\(item.imageFormatLabel) · \(item.formattedImageMeta) · \(Self.relativeTimeString(from: item.lastUsedAt))"
             panel.orderFront(nil)
 
             let expectedID = item.id
@@ -184,21 +244,14 @@ public final class PreviewPanelController {
             let panelSize = NSSize(width: 360, height: anchorFrame.height)
             positionPanel(size: panelSize, beside: anchorFrame, matchAnchorHeight: true)
 
-            let formatTag: String
-            if item.hasHTML {
-                formatTag = "HTML 富文本 · "
-            } else if item.hasRTF {
-                formatTag = "RTF 富文本 · "
-            } else {
-                formatTag = ""
-            }
+            let formatTag = item.hasRichFormatting ? "富文本" : "纯文本"
             let relativeTime = Self.relativeTimeString(from: item.lastUsedAt)
-            metaLabel.stringValue = "\(formatTag)\(item.textLength) 字符 · \(relativeTime)"
+            metaLabel.stringValue = "\(formatTag) · \(item.textLength) 字符 · \(relativeTime)"
 
             let expectedID = item.id
             if let inlineText = item.textContent {
                 applyPreviewText(inlineText)
-                metaLabel.stringValue = "\(formatTag)\(inlineText.count) 字符 · \(relativeTime)"
+                metaLabel.stringValue = "\(formatTag) · \(inlineText.count) 字符 · \(relativeTime)"
                 panel.orderFront(nil)
             } else {
                 textView.string = ""
@@ -210,7 +263,7 @@ public final class PreviewPanelController {
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.currentItemID == expectedID, self.panel.isVisible else { return }
                         self.applyPreviewText(fullText)
-                        self.metaLabel.stringValue = "\(formatTag)\(fullText.count) 字符 · \(relativeTime)"
+                        self.metaLabel.stringValue = "\(formatTag) · \(fullText.count) 字符 · \(relativeTime)"
                     }
                 }
             }
@@ -220,23 +273,83 @@ public final class PreviewPanelController {
             imageView.isHidden = true
             textScrollView.isHidden = false
 
-            let panelSize = NSSize(width: 360, height: anchorFrame.height)
-            positionPanel(size: panelSize, beside: anchorFrame, matchAnchorHeight: true)
-
             let expectedID = item.id
             let paths = item.filePaths
             let relativeCopied = Self.relativeTimeString(from: item.lastUsedAt)
-            metaLabel.stringValue = "\(paths.count) 个文件 · \(relativeCopied)"
-            applyPreviewText(paths.joined(separator: "\n"))
+            if item.isSingleImageFile, item.imageWidth > 0, item.imageHeight > 0 {
+                let dynamicSize = computeFileCoverPanelSize(
+                    pixelWidth: item.imageWidth,
+                    pixelHeight: item.imageHeight,
+                    anchorFrame: anchorFrame
+                )
+                positionPanel(size: dynamicSize, beside: anchorFrame, matchAnchorHeight: false)
+            } else {
+                let panelSize = NSSize(width: 360, height: anchorFrame.height)
+                positionPanel(size: panelSize, beside: anchorFrame, matchAnchorHeight: true)
+            }
+
+            metaLabel.stringValue = paths.count == 1
+                ? "访达 · \(relativeCopied)"
+                : "访达 · 共 \(paths.count) 项 · \(relativeCopied)"
+            textView.string = ""
             panel.orderFront(nil)
 
+            let backingScale = panel.screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+            let qlTargetSize = CGSize(width: 560, height: max(420, anchorFrame.height))
             previewLoadQueue.async { [weak self] in
                 guard let self else { return }
-                let summary = Self.buildFilePreview(paths: paths, copiedRelativeTime: relativeCopied)
+                let summary = Self.buildFilePreview(
+                    paths: paths,
+                    copiedRelativeTime: relativeCopied,
+                    isCancelled: { [weak self] in
+                        guard let self else { return true }
+                        return !self.isPreviewGenerationCurrent(expectedGen)
+                    }
+                )
+                guard self.isPreviewGenerationCurrent(expectedGen) else { return }
+                var standaloneImageCover: NSImage?
+                var standaloneImageDims: (width: Int, height: Int)?
+                var shouldRequestQuickLook = false
+                var singleFileURL: URL?
+
+                if paths.count == 1, let path = paths.first {
+                    let url = URL(fileURLWithPath: path)
+                    var isDir: ObjCBool = false
+                    if FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue {
+                        singleFileURL = url
+                        if ClipItem.isImageFilePath(path) {
+                            standaloneImageDims = ImageStore.readUprightImageDimensions(at: url)
+                            standaloneImageCover = ImageStore.loadStandaloneCoverImage(at: url, maxPixelSize: 1120)
+                        } else {
+                            shouldRequestQuickLook = true
+                        }
+                    }
+                }
+
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.currentItemID == expectedID, self.panel.isVisible else { return }
                     self.applyAttributedPreview(summary.attributedBody)
                     self.metaLabel.stringValue = summary.metaLine
+
+                    if let cover = standaloneImageCover {
+                        let w = standaloneImageDims?.width ?? Int(cover.size.width * 2)
+                        let h = standaloneImageDims?.height ?? Int(cover.size.height * 2)
+                        let dynamicSize = self.computeFileCoverPanelSize(
+                            pixelWidth: w,
+                            pixelHeight: h,
+                            anchorFrame: self.currentAnchorFrame
+                        )
+                        self.fileCoverImageView.image = cover
+                        self.setFileCoverVisible(true)
+                        self.positionPanel(size: dynamicSize, beside: self.currentAnchorFrame, matchAnchorHeight: false)
+                    } else if shouldRequestQuickLook, let url = singleFileURL {
+                        self.requestQuickLookCover(
+                            for: url,
+                            expectedID: expectedID,
+                            targetSize: qlTargetSize,
+                            scale: backingScale
+                        )
+                    }
                 }
             }
         }
@@ -251,14 +364,79 @@ public final class PreviewPanelController {
 
     /// Immediately clears any held image reference and text buffer, and hides the panel.
     public func hideAndRelease() {
+        cancelActiveQLRequest()
+        _ = bumpPreviewGeneration()
         currentItemID = nil
         imageView.image = nil
+        fileCoverImageView.image = nil
+        setFileCoverVisible(false)
         textView.string = ""
         metaLabel.stringValue = ""
         panel.orderOut(nil)
     }
 
     // MARK: - Helpers
+
+    private func bumpPreviewGeneration() -> UInt64 {
+        stateLock.withLock {
+            previewGeneration &+= 1
+            return previewGeneration
+        }
+    }
+
+    private func isPreviewGenerationCurrent(_ expected: UInt64) -> Bool {
+        stateLock.withLock { previewGeneration == expected }
+    }
+
+    private func setFileCoverVisible(_ visible: Bool) {
+        fileCoverContainer.isHidden = !visible
+        if visible {
+            textTopToEffectConstraint.isActive = false
+            textFixedHeightConstraint.isActive = true
+            textTopToCoverConstraint.isActive = true
+        } else {
+            textTopToCoverConstraint.isActive = false
+            textFixedHeightConstraint.isActive = false
+            textTopToEffectConstraint.isActive = true
+        }
+    }
+
+    private func cancelActiveQLRequest() {
+        if let req = activeQLRequest {
+            QLThumbnailGenerator.shared.cancel(req)
+            activeQLRequest = nil
+        }
+    }
+
+    private func requestQuickLookCover(for url: URL, expectedID: UUID, targetSize: CGSize, scale: CGFloat) {
+        let request = QLThumbnailGenerator.Request(
+            fileAt: url,
+            size: targetSize,
+            scale: scale,
+            representationTypes: .thumbnail
+        )
+        activeQLRequest = request
+        QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { [weak self] representation, _ in
+            let coverImage = representation?.nsImage
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.activeQLRequest === request {
+                    self.activeQLRequest = nil
+                }
+                guard self.currentItemID == expectedID, self.panel.isVisible, let coverImage else { return }
+                let coverPixelW = Int(round(coverImage.size.width * 2.0))
+                let coverPixelH = Int(round(coverImage.size.height * 2.0))
+                let dynamicSize = self.computeFileCoverPanelSize(
+                    pixelWidth: coverPixelW,
+                    pixelHeight: coverPixelH,
+                    anchorFrame: self.currentAnchorFrame
+                )
+                self.fileCoverImageView.image = coverImage
+                self.setFileCoverVisible(true)
+                self.positionPanel(size: dynamicSize, beside: self.currentAnchorFrame, matchAnchorHeight: false)
+            }
+        }
+    }
 
     private func applyPreviewText(_ text: String) {
         // Show full text cleanly (safe upper guard at 100,000 chars for NSTextView layout speed).
@@ -283,93 +461,199 @@ public final class PreviewPanelController {
         textScrollView.reflectScrolledClipView(textScrollView.contentView)
     }
 
-    private static let modificationDateFormatter: DateFormatter = {
+    private static let sameYearDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "MM-dd HH:mm"
+        return df
+    }()
+
+    private static let fullDateFormatter: DateFormatter = {
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd HH:mm"
         return df
     }()
 
-    /// Builds lightweight metadata preview (type, file size, modification time, and path)
-    /// using fast stat-only resource values without reading file contents or traversing folders.
+    private static func formatDate(_ date: Date) -> String {
+        let cal = Calendar.current
+        if cal.component(.year, from: date) == cal.component(.year, from: Date()) {
+            return sameYearDateFormatter.string(from: date)
+        }
+        return fullDateFormatter.string(from: date)
+    }
+
+    private static func isPackageDirectory(url: URL) -> Bool {
+        if let flag = try? url.resourceValues(forKeys: [.isPackageKey]).isPackage {
+            return flag
+        }
+        let ext = url.pathExtension.lowercased()
+        return ["app", "bundle", "framework", "pages", "numbers", "key", "rtfd", "playground", "xcodeproj"].contains(ext)
+    }
+
+    /// Computes total byte size inside a directory/package with strict entry count and wall-time caps
+    /// so huge directories never stall preview loading or consume extra memory.
+    public static func computeDirectorySize(
+        at url: URL,
+        maxEntries: Int = 3000,
+        maxDurationMs: Int = 80,
+        isCancelled: () -> Bool = { false }
+    ) -> (bytes: Int64, truncated: Bool, visited: Int) {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
+        guard let enumerator = fm.enumerator(
+            at: url,
+            includingPropertiesForKeys: keys,
+            options: [],
+            errorHandler: { _, _ in true }
+        ) else {
+            return (0, false, 0)
+        }
+
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds + UInt64(max(1, maxDurationMs)) * 1_000_000
+        var totalBytes: Int64 = 0
+        var visited = 0
+
+        for case let fileURL as URL in enumerator {
+            if isCancelled() {
+                return (totalBytes, true, visited)
+            }
+            visited += 1
+            if visited > maxEntries {
+                return (totalBytes, true, visited)
+            }
+            if visited & 63 == 0 && DispatchTime.now().uptimeNanoseconds >= deadlineNs {
+                return (totalBytes, true, visited)
+            }
+            if let values = try? fileURL.resourceValues(forKeys: Set(keys)),
+               values.isRegularFile == true,
+               let size = values.fileSize {
+                totalBytes += Int64(size)
+            }
+        }
+        return (totalBytes, false, visited)
+    }
+
+    private static func formatByteSize(_ bytes: Int64, truncated: Bool) -> String {
+        let text = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        return truncated ? "> \(text)" : text
+    }
+
+    public static func abbreviateHomePath(_ path: String) -> String {
+        let home = NSHomeDirectory()
+        if path == home {
+            return "~"
+        }
+        if path.hasPrefix(home + "/") {
+            return "~" + path.dropFirst(home.count)
+        }
+        return path
+    }
+
+    /// Builds concise, non-duplicated metadata preview for Finder path items:
+    /// - Body: filename, specific type + creation date (or missing warning), and `~`-abbreviated path.
+    /// - Footer: unified compact `访达 · <core spec & size> · <copied time>` that never overflows.
     public static func buildFilePreview(
         paths: [String],
-        copiedRelativeTime: String
+        copiedRelativeTime: String,
+        isCancelled: () -> Bool = { false }
     ) -> (attributedBody: NSAttributedString, metaLine: String) {
         let fm = FileManager.default
         let result = NSMutableAttributedString()
+        let compactParagraph = NSMutableParagraphStyle()
+        compactParagraph.lineSpacing = 2.5
+
         let titleAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 13.5, weight: .semibold),
-            .foregroundColor: NSColor.labelColor
+            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: compactParagraph
         ]
         let metaAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 12),
-            .foregroundColor: NSColor.secondaryLabelColor
+            .foregroundColor: NSColor.labelColor.withAlphaComponent(0.80),
+            .paragraphStyle: compactParagraph
         ]
         let missingAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 12, weight: .medium),
-            .foregroundColor: NSColor.systemOrange
+            .foregroundColor: NSColor.systemOrange,
+            .paragraphStyle: compactParagraph
         ]
         let pathAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 11.5),
-            .foregroundColor: NSColor.tertiaryLabelColor
+            .foregroundColor: NSColor.labelColor.withAlphaComponent(0.70),
+            .paragraphStyle: compactParagraph
         ]
 
         if paths.count == 1, let path = paths.first {
             let url = URL(fileURLWithPath: path)
             let name = url.lastPathComponent
-            result.append(NSAttributedString(string: "\(name)\n\n", attributes: titleAttrs))
+            let shortPath = abbreviateHomePath(path)
+            result.append(NSAttributedString(string: "\(name)\n", attributes: titleAttrs))
 
             if fm.fileExists(atPath: path),
                let attrs = try? fm.attributesOfItem(atPath: path) {
                 let fileType = attrs[.type] as? FileAttributeType
                 let isDir = (fileType == .typeDirectory)
+                let isPkg = isDir && isPackageDirectory(url: url)
+                let defaultTypeName: String
+                if isPkg {
+                    defaultTypeName = url.pathExtension.lowercased() == "app" ? "应用程序" : "数据包"
+                } else if isDir {
+                    defaultTypeName = "文件夹"
+                } else {
+                    defaultTypeName = url.pathExtension.isEmpty ? "文件" : "\(url.pathExtension.uppercased()) 文件"
+                }
                 let typeDesc = (try? url.resourceValues(forKeys: [.localizedTypeDescriptionKey]).localizedTypeDescription)
-                    ?? (isDir ? "文件夹" : (url.pathExtension.isEmpty ? "文件" : "\(url.pathExtension.uppercased()) 文件"))
-                let modDate = attrs[.modificationDate] as? Date
-                let modStr = modDate.map { modificationDateFormatter.string(from: $0) }
+                    ?? defaultTypeName
+                let createdDate = (attrs[.creationDate] as? Date) ?? (attrs[.modificationDate] as? Date)
+                let createdStr = createdDate.map { formatDate($0) }
                 let byteSize = (attrs[.size] as? NSNumber)?.int64Value
 
-                var lines: [String] = ["类型：\(typeDesc)"]
-                var sizePart: String?
-                if !isDir, let byteSize {
-                    let formattedSize = ByteCountFormatter.string(fromByteCount: byteSize, countStyle: .file)
-                    lines.append("大小：\(formattedSize)")
-                    sizePart = formattedSize
+                var infoParts: [String] = [typeDesc]
+                if let createdStr {
+                    infoParts.append("创建于 \(createdStr)")
                 }
-                if let modStr {
-                    lines.append("修改时间：\(modStr)")
-                }
-                result.append(NSAttributedString(string: lines.joined(separator: "\n") + "\n\n", attributes: metaAttrs))
-                result.append(NSAttributedString(string: path, attributes: pathAttrs))
+                result.append(NSAttributedString(string: infoParts.joined(separator: " · ") + "\n", attributes: metaAttrs))
+                result.append(NSAttributedString(string: shortPath, attributes: pathAttrs))
 
-                var footerParts: [String] = []
-                if let sizePart {
-                    footerParts.append(sizePart)
+                var footerParts: [String] = ["访达"]
+                if isPkg {
+                    let dirSize = computeDirectorySize(at: url, isCancelled: isCancelled)
+                    footerParts.append(formatByteSize(dirSize.bytes, truncated: dirSize.truncated))
                 } else if isDir {
-                    footerParts.append("文件夹")
-                }
-                if let modStr {
-                    footerParts.append("修改于 \(modStr)")
+                    let visibleChildren = (try? fm.contentsOfDirectory(atPath: path))?.filter { !$0.hasPrefix(".") } ?? []
+                    footerParts.append("含 \(visibleChildren.count) 项")
+                    if visibleChildren.count > 0 {
+                        let dirSize = computeDirectorySize(at: url, isCancelled: isCancelled)
+                        footerParts.append(formatByteSize(dirSize.bytes, truncated: dirSize.truncated))
+                    }
                 } else {
-                    footerParts.append(copiedRelativeTime)
+                    if ClipItem.isImageFilePath(path), let dims = ImageStore.readUprightImageDimensions(at: url) {
+                        footerParts.append("\(dims.width)×\(dims.height)")
+                    }
+                    if let byteSize {
+                        footerParts.append(ByteCountFormatter.string(fromByteCount: byteSize, countStyle: .file))
+                    }
                 }
+                footerParts.append(copiedRelativeTime)
                 return (result, footerParts.joined(separator: " · "))
             } else {
-                result.append(NSAttributedString(string: "状态：原文件已被移动或删除\n\n", attributes: missingAttrs))
-                result.append(NSAttributedString(string: path, attributes: pathAttrs))
-                return (result, "原文件已不存在 · \(copiedRelativeTime)")
+                result.append(NSAttributedString(string: "原文件已被移动或删除，无法再次粘贴\n\n", attributes: missingAttrs))
+                result.append(NSAttributedString(string: shortPath, attributes: pathAttrs))
+                return (result, "访达 · 已失效 · \(copiedRelativeTime)")
             }
         }
 
-        // Multiple files: inspect up to 100 entries to stay instantaneous.
+        // Multiple Finder items: inspect up to 100 entries with a shared bounded directory-size budget.
         let maxDisplay = 100
-        var totalRegularBytes: Int64 = 0
-        var regularFileCount = 0
         var missingCount = 0
+        var totalBytes: Int64 = 0
+        var hasSizedItem = false
+        var sizeTruncated = false
+        var remainingDirBudget = 3000
 
         for (index, path) in paths.prefix(maxDisplay).enumerated() {
             let url = URL(fileURLWithPath: path)
             let name = url.lastPathComponent
+            let shortPath = abbreviateHomePath(path)
             if index > 0 {
                 result.append(NSAttributedString(string: "\n\n", attributes: metaAttrs))
             }
@@ -378,38 +662,60 @@ public final class PreviewPanelController {
             if fm.fileExists(atPath: path),
                let attrs = try? fm.attributesOfItem(atPath: path) {
                 let isDir = (attrs[.type] as? FileAttributeType) == .typeDirectory
+                let isPkg = isDir && isPackageDirectory(url: url)
                 var detailParts: [String] = []
                 if isDir {
-                    detailParts.append("文件夹")
+                    if !isPkg {
+                        detailParts.append("文件夹")
+                    } else {
+                        detailParts.append(url.pathExtension.lowercased() == "app" ? "应用程序" : "数据包")
+                    }
+                    if remainingDirBudget > 0 {
+                        let dirSize = computeDirectorySize(
+                            at: url,
+                            maxEntries: remainingDirBudget,
+                            maxDurationMs: 50,
+                            isCancelled: isCancelled
+                        )
+                        remainingDirBudget = max(0, remainingDirBudget - dirSize.visited)
+                        totalBytes += dirSize.bytes
+                        hasSizedItem = true
+                        if dirSize.truncated { sizeTruncated = true }
+                        if dirSize.bytes > 0 || dirSize.truncated {
+                            detailParts.append(formatByteSize(dirSize.bytes, truncated: dirSize.truncated))
+                        }
+                    } else {
+                        sizeTruncated = true
+                    }
                 } else if let byteSize = (attrs[.size] as? NSNumber)?.int64Value {
-                    totalRegularBytes += byteSize
-                    regularFileCount += 1
+                    totalBytes += byteSize
+                    hasSizedItem = true
                     detailParts.append(ByteCountFormatter.string(fromByteCount: byteSize, countStyle: .file))
                 }
-                if let mod = attrs[.modificationDate] as? Date {
-                    detailParts.append("修改于 \(modificationDateFormatter.string(from: mod))")
+                if let created = (attrs[.creationDate] as? Date) ?? (attrs[.modificationDate] as? Date) {
+                    detailParts.append("创建于 \(formatDate(created))")
                 }
                 if !detailParts.isEmpty {
                     result.append(NSAttributedString(string: detailParts.joined(separator: " · ") + "\n", attributes: metaAttrs))
                 }
             } else {
                 missingCount += 1
-                result.append(NSAttributedString(string: "原文件已不存在\n", attributes: missingAttrs))
+                result.append(NSAttributedString(string: "原文件已失效\n", attributes: missingAttrs))
             }
-            result.append(NSAttributedString(string: path, attributes: pathAttrs))
+            result.append(NSAttributedString(string: shortPath, attributes: pathAttrs))
         }
 
         if paths.count > maxDisplay {
-            result.append(NSAttributedString(string: "\n\n……其余 \(paths.count - maxDisplay) 个文件未展开", attributes: metaAttrs))
+            result.append(NSAttributedString(string: "\n\n……其余 \(paths.count - maxDisplay) 项未展开", attributes: metaAttrs))
+            sizeTruncated = true
         }
 
-        var footerParts: [String] = ["\(paths.count) 个文件"]
-        if regularFileCount > 0 {
-            let totalStr = ByteCountFormatter.string(fromByteCount: totalRegularBytes, countStyle: .file)
-            footerParts.append("共 \(totalStr)")
-        }
-        if missingCount > 0 {
-            footerParts.append("\(missingCount) 个已失效")
+        let countSegment = missingCount > 0
+            ? "共 \(paths.count) 项（\(missingCount) 项失效）"
+            : "共 \(paths.count) 项"
+        var footerParts: [String] = ["访达", countSegment]
+        if hasSizedItem && (totalBytes > 0 || sizeTruncated || missingCount < paths.count) {
+            footerParts.append(formatByteSize(totalBytes, truncated: sizeTruncated))
         }
         footerParts.append(copiedRelativeTime)
         return (result, footerParts.joined(separator: " · "))
@@ -435,6 +741,41 @@ public final class PreviewPanelController {
         let boxW = max(minW, min(maxW, ceil(drawW)))
         let boxH = max(minH, min(maxH, ceil(drawH)))
         return NSSize(width: boxW + 20, height: boxH + 42)
+    }
+
+    /// Computes dynamic panel size for Finder items with visual covers (images, videos, PDFs, docs)
+    /// using the exact same image-area budget as clipboard images plus the compact metadata strip below.
+    private func computeFileCoverPanelSize(pixelWidth: Int, pixelHeight: Int, anchorFrame: NSRect) -> NSSize {
+        let horizontalChrome: CGFloat = 32
+        let verticalChrome: CGFloat = 137
+
+        let anchorCenter = NSPoint(x: anchorFrame.midX, y: anchorFrame.midY)
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(anchorCenter) })
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(anchorFrame) })
+            ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        let maxW: CGFloat = 560
+        let maxScreenCoverH = max(240, visible.height - verticalChrome - 24)
+        let maxH: CGFloat = min(max(420, anchorFrame.height), maxScreenCoverH)
+        let minPanelW: CGFloat = 340
+        let minCoverH: CGFloat = 160
+
+        guard pixelWidth > 0 && pixelHeight > 0 else {
+            return NSSize(width: 420, height: max(anchorFrame.height, 360))
+        }
+
+        var drawW = CGFloat(pixelWidth) / 2.0
+        var drawH = CGFloat(pixelHeight) / 2.0
+        let scale = min(1.0, min(maxW / drawW, maxH / drawH))
+        drawW *= scale
+        drawH *= scale
+
+        let coverW = min(maxW, ceil(drawW))
+        let coverH = max(minCoverH, min(maxH, ceil(drawH)))
+        let panelW = max(minPanelW, coverW + horizontalChrome)
+        let panelH = min(visible.height - 24, coverH + verticalChrome)
+        return NSSize(width: panelW, height: panelH)
     }
 
     private func positionPanel(size: NSSize, beside anchorFrame: NSRect, matchAnchorHeight: Bool) {

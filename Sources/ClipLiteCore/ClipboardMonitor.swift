@@ -304,10 +304,17 @@ public final class ClipboardMonitor {
 
             let names = paths.map { URL(fileURLWithPath: $0).lastPathComponent }
             let title: String
+            var imgWidth = 0
+            var imgHeight = 0
             if names.count == 1 {
                 title = names[0]
+                if ClipItem.isImageFilePath(paths[0]),
+                   let dims = ImageStore.readUprightImageDimensions(at: URL(fileURLWithPath: paths[0])) {
+                    imgWidth = dims.width
+                    imgHeight = dims.height
+                }
             } else {
-                title = "\(names[0]) 等 \(names.count) 个文件"
+                title = "\(names[0]) 等 \(names.count) 项"
             }
 
             let item = ClipItem(
@@ -315,6 +322,8 @@ public final class ClipboardMonitor {
                 title: title,
                 textContent: joined,
                 filePaths: paths,
+                imageWidth: imgWidth,
+                imageHeight: imgHeight,
                 contentHash: hash
             )
             let (inserted, bumped, pruned) = self.historyStore.upsert(item, maxUnpinned: maxCount)
@@ -396,8 +405,9 @@ public final class ClipboardMonitor {
                 return
             }
 
-            let sizeText = ByteCountFormatter.string(fromByteCount: Int64(saved.byteSize), countStyle: .file)
-            let title = "图片 \(saved.width)×\(saved.height) · \(sizeText)"
+            let ext = URL(fileURLWithPath: saved.imageFilename).pathExtension.lowercased()
+            let formatLabel = (ext == "jpg" || ext == "jpeg") ? "JPG 图片" : (ext == "png" ? "PNG 图片" : "图片")
+            let title = "\(formatLabel) · \(saved.width)×\(saved.height)"
 
             let item = ClipItem(
                 id: itemID,

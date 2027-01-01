@@ -300,6 +300,49 @@ public final class ImageStore {
         lock.withLock { cachedThumbnailKeys.count }
     }
 
+    /// Reads upright pixel dimensions from an image file header without decoding pixels.
+    public static func readUprightImageDimensions(at url: URL) -> (width: Int, height: Int)? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [
+            kCGImageSourceShouldCache: false
+        ] as CFDictionary),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let rawW = props[kCGImagePropertyPixelWidth] as? Int,
+              let rawH = props[kCGImagePropertyPixelHeight] as? Int,
+              rawW > 0, rawH > 0 else {
+            return nil
+        }
+        let orientation = (props[kCGImagePropertyOrientation] as? Int) ?? 1
+        if (5...8).contains(orientation) {
+            return (rawH, rawW)
+        }
+        return (rawW, rawH)
+    }
+
+    /// Downsamples an external Finder image file strictly in memory for side-preview display
+    /// without storing anything in ClipLite's resource library or caches.
+    public static func loadStandaloneCoverImage(at url: URL, maxPixelSize: Int = 720) -> NSImage? {
+        return autoreleasepool {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, [
+                kCGImageSourceShouldCache: false
+            ] as CFDictionary) else {
+                return nil
+            }
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+            ]
+            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary) else {
+                return nil
+            }
+            return NSImage(
+                cgImage: cgImage,
+                size: NSSize(width: CGFloat(cgImage.width) / 2.0, height: CGFloat(cgImage.height) / 2.0)
+            )
+        }
+    }
+
     // MARK: - Private Helpers
 
     private func createUprightFullCGImage(from source: CGImageSource, maxDimension: Int, orientation: Int) -> CGImage? {

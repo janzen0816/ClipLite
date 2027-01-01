@@ -526,7 +526,7 @@ check(
 )
 print("PASS: Shortcut modifier guard & metadata-first pasteboard image classification")
 
-// 13. Test lightweight file preview metadata (size, modification date, missing file)
+// 13. Test unified Finder preview metadata (creation date, folder size, .app package size, multi-item size, missing file) & image filter inclusion
 let sampleFileURL = tempDir.appendingPathComponent("sample-clip.txt")
 try Data(repeating: 0x41, count: 2048).write(to: sampleFileURL)
 let singleFilePreview = PreviewPanelController.buildFilePreview(
@@ -534,16 +534,47 @@ let singleFilePreview = PreviewPanelController.buildFilePreview(
     copiedRelativeTime: "刚刚"
 )
 let singleBody = singleFilePreview.attributedBody.string
-check(singleBody.contains("sample-clip.txt"), "File preview must show filename")
-check(singleBody.contains("大小：") && singleBody.contains("修改时间："), "File preview must show size and modification time")
-check(singleFilePreview.metaLine.contains("修改于"), "File preview footer must show modification time")
+check(singleBody.contains("sample-clip.txt") && singleBody.contains("创建于 "), "File preview body must show filename and creation date")
+check(singleFilePreview.metaLine.hasPrefix("访达 · ") && singleFilePreview.metaLine.contains("刚刚"), "File preview footer must follow unified Finder format")
+
+let sampleFolderURL = tempDir.appendingPathComponent("sample-folder", isDirectory: true)
+try FileManager.default.createDirectory(at: sampleFolderURL, withIntermediateDirectories: true)
+try Data(repeating: 0x42, count: 4096).write(to: sampleFolderURL.appendingPathComponent("inside.txt"))
+try Data("hidden".utf8).write(to: sampleFolderURL.appendingPathComponent(".DS_Store"))
+let folderPreview = PreviewPanelController.buildFilePreview(paths: [sampleFolderURL.path], copiedRelativeTime: "刚刚")
+check(folderPreview.metaLine.hasPrefix("访达 · 含 1 项 · ") && folderPreview.metaLine.contains("KB"), "Folder preview footer must show visible item count and total size")
+
+let sampleAppURL = tempDir.appendingPathComponent("Demo.app", isDirectory: true)
+let sampleAppContents = sampleAppURL.appendingPathComponent("Contents", isDirectory: true)
+try FileManager.default.createDirectory(at: sampleAppContents, withIntermediateDirectories: true)
+try Data(repeating: 0x43, count: 8192).write(to: sampleAppContents.appendingPathComponent("DemoBin"))
+let appPreview = PreviewPanelController.buildFilePreview(paths: [sampleAppURL.path], copiedRelativeTime: "刚刚")
+check(appPreview.metaLine.hasPrefix("访达 · ") && appPreview.metaLine.contains("KB") && !appPreview.metaLine.contains("含 1 项"), ".app package footer must show total byte size without folder child count")
+
+let multiPreview = PreviewPanelController.buildFilePreview(paths: [sampleFileURL.path, sampleFolderURL.path], copiedRelativeTime: "刚刚")
+check(multiPreview.metaLine.hasPrefix("访达 · 共 2 项 · ") && multiPreview.metaLine.contains("KB"), "Multi-item preview footer must include summed size")
+
+let sampleFinderPNG = tempDir.appendingPathComponent("poster.png")
+try makeSyntheticPNG(width: 640, height: 360).write(to: sampleFinderPNG)
+let finderImgPreview = PreviewPanelController.buildFilePreview(paths: [sampleFinderPNG.path], copiedRelativeTime: "刚刚")
+check(finderImgPreview.metaLine.contains("访达 · 640×360 · "), "Finder single image footer must show dimensions")
+check(ImageStore.loadStandaloneCoverImage(at: sampleFinderPNG, maxPixelSize: 320) != nil, "Standalone Finder image cover must load in memory")
+
+let finderFilterStore = try HistoryStore(databaseURL: tempDir.appendingPathComponent("finder-filter.sqlite"))
+let finderImgItem = ClipItem(kind: .file, title: "poster.png", textContent: sampleFinderPNG.path, filePaths: [sampleFinderPNG.path], imageWidth: 640, imageHeight: 360, contentHash: "fimg1")
+let finderVidItem = ClipItem(kind: .file, title: "demo.mp4", textContent: "/tmp/demo.mp4", filePaths: ["/tmp/demo.mp4"], contentHash: "fvid1")
+_ = finderFilterStore.upsert(finderImgItem, maxUnpinned: 10)
+_ = finderFilterStore.upsert(finderVidItem, maxUnpinned: 10)
+check(finderFilterStore.fetchItems(filter: .image).map(\.id) == [finderImgItem.id], "Image filter must include single Finder image files and exclude videos")
+check(finderFilterStore.fetchItems(filter: .file).count == 2, "Finder filter must include all Finder items")
 
 let missingPreview = PreviewPanelController.buildFilePreview(
     paths: [tempDir.appendingPathComponent("missing-file.mp4").path],
     copiedRelativeTime: "刚刚"
 )
 check(missingPreview.attributedBody.string.contains("已被移动或删除"), "Missing file preview must indicate deleted/moved status")
-print("PASS: Lightweight file preview metadata (size, modification time, missing guard)")
+check(missingPreview.metaLine == "访达 · 已失效 · 刚刚", "Missing file footer must follow unified Finder format")
+print("PASS: Unified Finder preview metadata, folder count, standalone image cover & filter inclusion")
 
 // 14. Test custom filter order normalization & persistence (`.all` pinned at index 0)
 let filterOrderSuiteName = "dev.cliplite.selftest.filterorder.\(UUID().uuidString)"
