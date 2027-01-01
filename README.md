@@ -1,6 +1,25 @@
-# ClipLite
-
-轻量级原生 macOS 剪贴板历史管理工具，基于纯 Swift + AppKit + SQLite + ImageIO 编写，零第三方依赖，专为解决高频截图预览时的内存膨胀问题而设计。
+<div align="center">
+  <img src="docs/icon.png" width="128" height="128" alt="ClipLite icon" />
+  <h1>ClipLite</h1>
+  <p><strong>轻量级原生 macOS 剪贴板历史管理工具</strong></p>
+  <p>基于纯 Swift + AppKit + SQLite + ImageIO 编写，零第三方依赖，专为解决高频截图预览时的内存膨胀问题而设计。</p>
+  <p>
+    <a href="https://github.com/janzen0816/ClipLite/releases/latest">
+      <img src="https://img.shields.io/github/v/release/janzen0816/ClipLite?label=Release&color=0A84FF" alt="Release" />
+    </a>
+    <img src="https://img.shields.io/badge/macOS-13.0%2B-111827" alt="macOS 13.0+" />
+    <img src="https://img.shields.io/badge/Swift-AppKit-F05138" alt="Swift AppKit" />
+    <a href="LICENSE">
+      <img src="https://img.shields.io/github/license/janzen0816/ClipLite?color=22C55E" alt="MIT License" />
+    </a>
+  </p>
+  <p>
+    <a href="https://github.com/janzen0816/ClipLite/releases/latest">下载最新版本</a> ·
+    <a href="#核心特性">核心特性</a> ·
+    <a href="#快捷键一览">快捷键</a> ·
+    <a href="#从源码构建">从源码构建</a>
+  </p>
+</div>
 
 ## 为什么做 ClipLite
 
