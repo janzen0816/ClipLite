@@ -639,4 +639,21 @@ Thread.sleep(forTimeInterval: 0.35)
 RunLoop.main.run(until: Date().addingTimeInterval(0.06))
 check(cmdVCount == prevPasteSentCount, "Stalled main thread past deadline must NOT fire Cmd+V")
 print("PASS: EXIF orientation preservation, empty-HTML+RTF fallback, and monotonic paste deadline")
+
+// 16. Test UpdateChecker semver comparison & partial missing file inspection
+check(UpdateChecker.isVersion("v1.2.1", newerThan: "1.2.0"), "v1.2.1 must be newer than 1.2.0")
+check(UpdateChecker.isVersion("1.10.0", newerThan: "1.2.9"), "1.10.0 must be newer than 1.2.9")
+check(!UpdateChecker.isVersion("v1.2.0", newerThan: "1.2"), "v1.2.0 must equal 1.2")
+check(!UpdateChecker.isVersion("1.1.9", newerThan: "1.2.0"), "1.1.9 must not be newer than 1.2.0")
+
+let partialBatchItem = ClipItem(
+    kind: .file,
+    title: "poster.png 等 2 项",
+    textContent: "\(sampleFinderPNG.path)\n\(tempDir.appendingPathComponent("missing-batch-item.txt").path)",
+    filePaths: [sampleFinderPNG.path, tempDir.appendingPathComponent("missing-batch-item.txt").path],
+    contentHash: "partial_batch_1"
+)
+let batchStatus = PasteService.inspectFileAvailability(for: partialBatchItem)
+check(batchStatus.existing.count == 1 && batchStatus.missingCount == 1, "inspectFileAvailability must detect 1 existing and 1 missing file")
+print("PASS: UpdateChecker semver comparison & batch file availability inspection")
 print("ALL SELF-TESTS PASSED!")

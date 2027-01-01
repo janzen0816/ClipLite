@@ -221,6 +221,22 @@ public final class PasteService {
         return wroteAny ? pbItem : nil
     }
 
+    /// Checks which paths in a Finder file item still exist on disk before batch pasting.
+    public static func inspectFileAvailability(for item: ClipItem) -> (existing: [String], missingCount: Int) {
+        guard item.kind == .file else { return ([], 0) }
+        var existing: [String] = []
+        var missingCount = 0
+        let fm = FileManager.default
+        for path in item.filePaths {
+            if fm.fileExists(atPath: path) {
+                existing.append(path)
+            } else {
+                missingCount += 1
+            }
+        }
+        return (existing, missingCount)
+    }
+
     @discardableResult
     public static func writeItem(
         _ item: ClipItem,

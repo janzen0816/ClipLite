@@ -33,6 +33,13 @@ public final class PreferencesWindowController: NSWindowController, NSTextFieldD
     private let countValueLabel = NSTextField(labelWithString: "--")
     private let diskValueLabel = NSTextField(labelWithString: "--")
 
+    // Footer: Version & manual update check
+    private let versionLabel = NSTextField(labelWithString: "")
+    private let updateStatusLabel = NSTextField(labelWithString: "")
+    private var checkUpdateButton: NSButton!
+    private var isCheckingUpdate = false
+    private var updateCheckGeneration: UInt64 = 0
+
     public var onHotKeyChanged: ((UInt32, UInt32) -> Bool)?
     public var onHotKeyCleared: (() -> Void)?
     public var onHotKeyRecordingChanged: ((Bool) -> Void)?
@@ -85,6 +92,7 @@ public final class PreferencesWindowController: NSWindowController, NSTextFieldD
 
     public func showAndRefresh() {
         shortcutRecorder.stopRecording()
+        resetUpdateStatusIfIdle()
         syncFromSettings()
         refreshStats()
         NSApp.activate(ignoringOtherApps: true)
@@ -103,6 +111,16 @@ public final class PreferencesWindowController: NSWindowController, NSTextFieldD
 
     public func windowWillClose(_ notification: Notification) {
         shortcutRecorder.stopRecording()
+        updateCheckGeneration &+= 1
+        isCheckingUpdate = false
+        checkUpdateButton?.isEnabled = true
+        checkUpdateButton?.title = "检查更新"
+        updateStatusLabel.stringValue = ""
+    }
+
+    private func resetUpdateStatusIfIdle() {
+        guard !isCheckingUpdate else { return }
+        updateStatusLabel.stringValue = ""
     }
 
     // MARK: - UI Construction
@@ -114,7 +132,7 @@ public final class PreferencesWindowController: NSWindowController, NSTextFieldD
         root.orientation = .vertical
         root.alignment = .leading
         root.spacing = 18
-        root.edgeInsets = NSEdgeInsets(top: 14, left: 22, bottom: 20, right: 22)
+        root.edgeInsets = NSEdgeInsets(top: 14, left: 22, bottom: 16, right: 22)
         root.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(root)
 
@@ -314,6 +332,66 @@ public final class PreferencesWindowController: NSWindowController, NSTextFieldD
 
         let storageCard = makeCard(rows: [metricsRow, buttonRow], verticalPadding: 12)
         root.addArrangedSubview(storageCard)
+        root.setCustomSpacing(14, after: storageCard)
+
+        // ── Footer: 版本与更新 ──────────────────────────────────
+        versionLabel.stringValue = "ClipLite v\(UpdateChecker.currentVersion)"
+        versionLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        versionLabel.textColor = .secondaryLabelColor
+        versionLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        updateStatusLabel.stringValue = ""
+        updateStatusLabel.font = .systemFont(ofSize: 11.5)
+        updateStatusLabel.textColor = .tertiaryLabelColor
+        updateStatusLabel.lineBreakMode = .byTruncatingTail
+        updateStatusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        updateStatusLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let versionGroup = NSStackView(views: [versionLabel, updateStatusLabel])
+        versionGroup.orientation = .horizontal
+        versionGroup.alignment = .centerY
+        versionGroup.spacing = 8
+        versionGroup.translatesAutoresizingMaskIntoConstraints = false
+
+        let releasesBtn = NSButton(title: "GitHub", target: self, action: #selector(openReleasesPageClicked))
+        releasesBtn.bezelStyle = .rounded
+        releasesBtn.controlSize = .small
+        releasesBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        let checkBtn = NSButton(title: "检查更新", target: self, action: #selector(checkForUpdatesClicked))
+        checkBtn.bezelStyle = .rounded
+        checkBtn.controlSize = .small
+        checkBtn.translatesAutoresizingMaskIntoConstraints = false
+        self.checkUpdateButton = checkBtn
+
+        let footerActions = NSStackView(views: [releasesBtn, checkBtn])
+        footerActions.orientation = .horizontal
+        footerActions.alignment = .centerY
+        footerActions.spacing = 8
+        footerActions.translatesAutoresizingMaskIntoConstraints = false
+
+        let footerBar = NSView()
+        footerBar.translatesAutoresizingMaskIntoConstraints = false
+        footerBar.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
+        footerBar.addSubview(versionGroup)
+        footerBar.addSubview(footerActions)
+
+        NSLayoutConstraint.activate([
+            versionGroup.leadingAnchor.constraint(equalTo: footerBar.leadingAnchor, constant: 4),
+            versionGroup.centerYAnchor.constraint(equalTo: footerBar.centerYAnchor),
+            versionGroup.topAnchor.constraint(greaterThanOrEqualTo: footerBar.topAnchor),
+            versionGroup.bottomAnchor.constraint(lessThanOrEqualTo: footerBar.bottomAnchor),
+
+            footerActions.trailingAnchor.constraint(equalTo: footerBar.trailingAnchor, constant: -2),
+            footerActions.centerYAnchor.constraint(equalTo: footerBar.centerYAnchor),
+            footerActions.topAnchor.constraint(greaterThanOrEqualTo: footerBar.topAnchor),
+            footerActions.bottomAnchor.constraint(lessThanOrEqualTo: footerBar.bottomAnchor),
+            footerActions.leadingAnchor.constraint(greaterThanOrEqualTo: versionGroup.trailingAnchor, constant: 12),
+
+            footerBar.heightAnchor.constraint(greaterThanOrEqualToConstant: 24)
+        ])
+
+        root.addArrangedSubview(footerBar)
     }
 
     // MARK: - Layout Builders
@@ -678,6 +756,82 @@ public final class PreferencesWindowController: NSWindowController, NSTextFieldD
         imageStore.purgeTransientCaches(purgeThumbnailsImmediately: true)
         refreshStats()
         onHistoryPruned?()
+    }
+
+    @objc private func openReleasesPageClicked() {
+        NSWorkspace.shared.open(UpdateChecker.releasesPageURL)
+    }
+
+    @objc private func checkForUpdatesClicked() {
+        guard !isCheckingUpdate else { return }
+        updateCheckGeneration &+= 1
+        let expectedGen = updateCheckGeneration
+        isCheckingUpdate = true
+        checkUpdateButton.isEnabled = false
+        checkUpdateButton.title = "检查中…"
+        updateStatusLabel.textColor = .secondaryLabelColor
+        updateStatusLabel.stringValue = "正在连接 GitHub…"
+
+        UpdateChecker.checkForUpdates { [weak self] result in
+            guard let self, self.updateCheckGeneration == expectedGen else { return }
+            self.isCheckingUpdate = false
+            self.checkUpdateButton.isEnabled = true
+            self.checkUpdateButton.title = "检查更新"
+
+            switch result {
+            case .upToDate:
+                self.updateStatusLabel.textColor = .systemGreen
+                self.updateStatusLabel.stringValue = "已是最新版本"
+
+            case let .updateAvailable(latestVersion, releaseURL, releaseNotes):
+                self.updateStatusLabel.textColor = .controlAccentColor
+                self.updateStatusLabel.stringValue = "发现新版本 v\(latestVersion)"
+
+                let alert = NSAlert()
+                alert.alertStyle = .informational
+                alert.messageText = "发现新版本 ClipLite v\(latestVersion)"
+                var info = "当前版本为 v\(UpdateChecker.currentVersion)。"
+                if !releaseNotes.isEmpty {
+                    info += "\n\n\(releaseNotes)"
+                }
+                alert.informativeText = info
+                alert.addButton(withTitle: "前往下载")
+                alert.addButton(withTitle: "稍后再说")
+
+                let handleChoice: (NSApplication.ModalResponse) -> Void = { response in
+                    if response == .alertFirstButtonReturn {
+                        NSWorkspace.shared.open(releaseURL)
+                    }
+                }
+                if let win = self.window, win.isVisible {
+                    alert.beginSheetModal(for: win, completionHandler: handleChoice)
+                } else {
+                    handleChoice(alert.runModal())
+                }
+
+            case let .failed(message):
+                self.updateStatusLabel.textColor = .systemOrange
+                self.updateStatusLabel.stringValue = "检查失败"
+
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "检查更新失败"
+                alert.informativeText = message
+                alert.addButton(withTitle: "打开 GitHub 发布页")
+                alert.addButton(withTitle: "关闭")
+
+                let handleChoice: (NSApplication.ModalResponse) -> Void = { response in
+                    if response == .alertFirstButtonReturn {
+                        NSWorkspace.shared.open(UpdateChecker.releasesPageURL)
+                    }
+                }
+                if let win = self.window, win.isVisible {
+                    alert.beginSheetModal(for: win, completionHandler: handleChoice)
+                } else {
+                    handleChoice(alert.runModal())
+                }
+            }
+        }
     }
 
     @objc private func quitAppClicked() {

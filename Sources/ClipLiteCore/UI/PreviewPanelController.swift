@@ -98,6 +98,8 @@ public final class PreviewPanelController {
         coverImg.translatesAutoresizingMaskIntoConstraints = false
         coverImg.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         coverImg.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        coverImg.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        coverImg.setContentHuggingPriority(.defaultLow, for: .vertical)
         coverImg.wantsLayer = true
         coverImg.layer?.cornerRadius = 5
         coverImg.layer?.masksToBounds = true
@@ -148,6 +150,11 @@ public final class PreviewPanelController {
         meta.font = .systemFont(ofSize: 11.5)
         meta.textColor = NSColor.labelColor.withAlphaComponent(0.82)
         meta.lineBreakMode = .byTruncatingTail
+        meta.maximumNumberOfLines = 1
+        meta.cell?.usesSingleLineMode = true
+        meta.cell?.truncatesLastVisibleLine = true
+        meta.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        meta.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         meta.translatesAutoresizingMaskIntoConstraints = false
         self.metaLabel = meta
 
@@ -222,8 +229,8 @@ public final class PreviewPanelController {
                 height: item.imageHeight,
                 maxHeight: anchorFrame.height
             )
-            positionPanel(size: targetSize, beside: anchorFrame, matchAnchorHeight: false)
             metaLabel.stringValue = "\(item.imageFormatLabel) · \(item.formattedImageMeta) · \(Self.relativeTimeString(from: item.lastUsedAt))"
+            positionPanel(size: targetSize, beside: anchorFrame, matchAnchorHeight: false)
             panel.orderFront(nil)
 
             let expectedID = item.id
@@ -241,12 +248,12 @@ public final class PreviewPanelController {
             imageView.isHidden = true
             textScrollView.isHidden = false
 
-            let panelSize = NSSize(width: 360, height: anchorFrame.height)
-            positionPanel(size: panelSize, beside: anchorFrame, matchAnchorHeight: true)
-
             let formatTag = item.hasRichFormatting ? "富文本" : "纯文本"
             let relativeTime = Self.relativeTimeString(from: item.lastUsedAt)
             metaLabel.stringValue = "\(formatTag) · \(item.textLength) 字符 · \(relativeTime)"
+
+            let panelSize = NSSize(width: 360, height: anchorFrame.height)
+            positionPanel(size: panelSize, beside: anchorFrame, matchAnchorHeight: true)
 
             let expectedID = item.id
             if let inlineText = item.textContent {
@@ -276,6 +283,10 @@ public final class PreviewPanelController {
             let expectedID = item.id
             let paths = item.filePaths
             let relativeCopied = Self.relativeTimeString(from: item.lastUsedAt)
+            metaLabel.stringValue = paths.count == 1
+                ? "访达 · \(relativeCopied)"
+                : "访达 · 共 \(paths.count) 项 · \(relativeCopied)"
+            textView.string = ""
             if item.isSingleImageFile, item.imageWidth > 0, item.imageHeight > 0 {
                 let dynamicSize = computeFileCoverPanelSize(
                     pixelWidth: item.imageWidth,
@@ -287,11 +298,6 @@ public final class PreviewPanelController {
                 let panelSize = NSSize(width: 360, height: anchorFrame.height)
                 positionPanel(size: panelSize, beside: anchorFrame, matchAnchorHeight: true)
             }
-
-            metaLabel.stringValue = paths.count == 1
-                ? "访达 · \(relativeCopied)"
-                : "访达 · 共 \(paths.count) 项 · \(relativeCopied)"
-            textView.string = ""
             panel.orderFront(nil)
 
             let backingScale = panel.screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
@@ -724,7 +730,7 @@ public final class PreviewPanelController {
     private func computeImagePanelSize(width: Int, height: Int, maxHeight: CGFloat) -> NSSize {
         let maxW: CGFloat = 560
         let maxH: CGFloat = max(420, maxHeight)
-        let minW: CGFloat = 200
+        let minW: CGFloat = 260
         let minH: CGFloat = 140
 
         guard width > 0 && height > 0 else {

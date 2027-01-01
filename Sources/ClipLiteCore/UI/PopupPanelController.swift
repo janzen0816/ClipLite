@@ -1348,6 +1348,26 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
 
         hide()
 
+        // Guard against silent partial drops when a multi-file Finder batch has missing entries.
+        if item.kind == .file && item.filePaths.count > 1 {
+            let availability = PasteService.inspectFileAvailability(for: item)
+            if !availability.existing.isEmpty && availability.missingCount > 0 {
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "部分文件已移动或删除"
+                alert.informativeText = "原始批量记录共 \(item.filePaths.count) 项，其中 \(availability.missingCount) 项已失效。是否仅粘贴其余 \(availability.existing.count) 项？"
+                alert.addButton(withTitle: "仅粘贴其余 \(availability.existing.count) 项")
+                alert.addButton(withTitle: "取消")
+                if alert.runModal() != .alertFirstButtonReturn {
+                    if let targetApp, !targetApp.isTerminated {
+                        _ = targetApp.activate(options: [])
+                    }
+                    return
+                }
+            }
+        }
+
         let outcome = pasteService.selectAndPaste(
             item: item,
             restoreApp: targetApp,
