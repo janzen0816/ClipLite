@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import Foundation
+import UniformTypeIdentifiers
 
 private final class FloatingClipPanel: NSPanel {
     override var canBecomeKey: Bool { true }
@@ -117,6 +118,7 @@ private final class ClipItemCellView: NSTableCellView {
     private let titleLabel = NSTextField(labelWithString: "")
     private let pinImageView = NSImageView()
     private let shortcutLabel = NSTextField(labelWithString: "")
+    private var representedItemID: UUID?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -219,7 +221,16 @@ private final class ClipItemCellView: NSTableCellView {
         ])
     }
 
-    func configure(item: ClipItem, rowIndex: Int, imageStore: ImageStore) {
+    func configure(
+        item: ClipItem,
+        rowIndex: Int,
+        imageStore: ImageStore,
+        fileIconCache: NSCache<NSString, NSImage>,
+        ioQueue: DispatchQueue
+    ) {
+        let expectedID = item.id
+        representedItemID = expectedID
+
         let displayTitle: String
         switch item.kind {
         case .image:
@@ -247,10 +258,26 @@ private final class ClipItemCellView: NSTableCellView {
             badgeBox.isHidden = true
             symbolImageView.isHidden = true
             thumbnailView.isHidden = false
-            thumbnailView.image = imageStore.loadThumbnail(
+            if let cached = imageStore.cachedThumbnail(
                 thumbnailFilename: item.thumbnailFilename,
                 fallbackImageFilename: item.imageFilename
-            )
+            ) {
+                thumbnailView.image = cached
+            } else {
+                thumbnailView.image = nil
+                let thumbName = item.thumbnailFilename
+                let imgName = item.imageFilename
+                ioQueue.async { [weak self, weak imageStore] in
+                    let loaded = imageStore?.loadThumbnail(
+                        thumbnailFilename: thumbName,
+                        fallbackImageFilename: imgName
+                    )
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.representedItemID == expectedID else { return }
+                        self.thumbnailView.image = loaded
+                    }
+                }
+            }
 
         case .file:
             thumbnailView.isHidden = true
@@ -258,15 +285,35 @@ private final class ClipItemCellView: NSTableCellView {
             badgeBox.isHidden = false
             badgeBox.fillColor = NSColor.labelColor.withAlphaComponent(0.06)
             symbolImageView.isHidden = false
-            if let firstPath = item.filePaths.first, FileManager.default.fileExists(atPath: firstPath) {
-                let fileIcon = NSWorkspace.shared.icon(forFile: firstPath)
-                fileIcon.size = NSSize(width: 16, height: 16)
-                symbolImageView.image = fileIcon
-                symbolImageView.contentTintColor = nil
+
+            if let firstPath = item.filePaths.first {
+                if let cachedIcon = fileIconCache.object(forKey: firstPath as NSString) {
+                    symbolImageView.image = cachedIcon
+                    symbolImageView.contentTintColor = nil
+                } else {
+                    // Instant zero-disk-I/O placeholder by filename extension so unmounted NAS / sleeping
+                    // USB drives can never stall popup rendering on the main thread.
+                    applyPlaceholderFileIcon(forPath: firstPath)
+                    ioQueue.async { [weak self, weak fileIconCache] in
+                        guard FileManager.default.fileExists(atPath: firstPath) else {
+                            DispatchQueue.main.async { [weak self] in
+                                guard let self, self.representedItemID == expectedID else { return }
+                                self.applyFallbackDocSymbol()
+                            }
+                            return
+                        }
+                        let realIcon = NSWorkspace.shared.icon(forFile: firstPath)
+                        realIcon.size = NSSize(width: 16, height: 16)
+                        fileIconCache?.setObject(realIcon, forKey: firstPath as NSString)
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, self.representedItemID == expectedID else { return }
+                            self.symbolImageView.image = realIcon
+                            self.symbolImageView.contentTintColor = nil
+                        }
+                    }
+                }
             } else {
-                symbolImageView.image = NSImage(systemSymbolName: "doc", accessibilityDescription: nil)
-                symbolImageView.symbolConfiguration = .init(pointSize: 12.5, weight: .medium)
-                symbolImageView.contentTintColor = .secondaryLabelColor
+                applyFallbackDocSymbol()
             }
 
         case .text:
@@ -287,7 +334,26 @@ private final class ClipItemCellView: NSTableCellView {
         }
     }
 
+    private func applyPlaceholderFileIcon(forPath path: String) {
+        let ext = URL(fileURLWithPath: path).pathExtension
+        if !ext.isEmpty, let contentType = UTType(filenameExtension: ext) {
+            let typeIcon = NSWorkspace.shared.icon(for: contentType)
+            typeIcon.size = NSSize(width: 16, height: 16)
+            symbolImageView.image = typeIcon
+            symbolImageView.contentTintColor = nil
+        } else {
+            applyFallbackDocSymbol()
+        }
+    }
+
+    private func applyFallbackDocSymbol() {
+        symbolImageView.image = NSImage(systemSymbolName: "doc", accessibilityDescription: nil)
+        symbolImageView.symbolConfiguration = .init(pointSize: 12.5, weight: .medium)
+        symbolImageView.contentTintColor = .secondaryLabelColor
+    }
+
     func releaseImage() {
+        representedItemID = nil
         thumbnailView.image = nil
     }
 
@@ -675,12 +741,18 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
     private var displayedSearchQuery: String = ""
     private var displayedFilter: HistoryFilter = .all
     private let searchQueue = DispatchQueue(label: "dev.cliplite.popup.search", qos: .userInteractive)
+    private let cellIOQueue = DispatchQueue(label: "dev.cliplite.popup.cellio", qos: .userInitiated)
+    private let fileIconCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 64
+        return cache
+    }()
     private var contextMenuItemID: UUID?
 
     public var onOpenPreferences: (() -> Void)?
     public var onQuitRequested: (() -> Void)?
     public var onAccessibilityPermissionNeeded: (() -> Void)?
-    public var onBeforeDestructiveClear: (() -> Void)?
+    public var onClearUnpinnedRequested: (() -> Void)?
     public var onPasteFailed: ((ClipItem) -> Void)?
 
     public var isVisible: Bool {
@@ -1028,6 +1100,7 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
         }
         items.removeAll()
         tableView.reloadData()
+        fileIconCache.removeAllObjects()
 
         // Immediately dump preview cache and schedule thumbnail cache purge after 2s idle.
         imageStore.purgeTransientCaches(purgeThumbnailsImmediately: false)
@@ -1466,7 +1539,7 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
             menu.addItem(withTitle: altTitle, action: #selector(contextPasteAlternateFormat), keyEquivalent: "").target = self
         }
         menu.addItem(withTitle: "仅复制到剪贴板", action: #selector(contextCopyOnly), keyEquivalent: "").target = self
-        if !revealableURLs(for: item).isEmpty {
+        if canOfferRevealInFolder(for: item) {
             menu.addItem(withTitle: "打开所在文件夹", action: #selector(contextRevealInFolder), keyEquivalent: "").target = self
         }
         menu.addItem(.separator())
@@ -1474,6 +1547,24 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
         menu.addItem(withTitle: "删除 (⌥⌫)", action: #selector(contextDelete), keyEquivalent: "").target = self
 
         NSMenu.popUpContextMenu(menu, with: event, for: tableView)
+    }
+
+    private func canOfferRevealInFolder(for item: ClipItem) -> Bool {
+        switch item.kind {
+        case .file:
+            guard !item.filePaths.isEmpty else { return false }
+            // Avoid synchronous VFS stat on external /Volumes/... mounts during right-click menu popup.
+            if item.filePaths.contains(where: { $0.hasPrefix("/Volumes/") }) {
+                return true
+            }
+            return item.filePaths.contains { FileManager.default.fileExists(atPath: $0) }
+        case .image:
+            guard let filename = item.imageFilename else { return false }
+            let url = imageStore.imagesDirectory.appendingPathComponent(filename)
+            return FileManager.default.fileExists(atPath: url.path)
+        case .text:
+            return false
+        }
     }
 
     private func revealableURLs(for item: ClipItem) -> [URL] {
@@ -1514,13 +1605,19 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
 
     @objc private func contextRevealInFolder() {
         guard let row = currentRowForContextMenuItem() else { return }
-        let urls = revealableURLs(for: items[row])
-        guard !urls.isEmpty else {
-            NSSound.beep()
-            return
-        }
+        let targetItem = items[row]
         hide()
-        NSWorkspace.shared.activateFileViewerSelecting(urls)
+        cellIOQueue.async { [weak self] in
+            guard let self else { return }
+            let urls = self.revealableURLs(for: targetItem)
+            DispatchQueue.main.async {
+                guard !urls.isEmpty else {
+                    NSSound.beep()
+                    return
+                }
+                NSWorkspace.shared.activateFileViewerSelecting(urls)
+            }
+        }
     }
 
     @objc private func contextTogglePin() {
@@ -1534,42 +1631,8 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
     }
 
     @objc private func clearUnpinnedClicked() {
-        let total = historyStore.totalCount()
-        let pinned = historyStore.pinnedCount()
-        let unpinned = max(0, total - pinned)
-        guard unpinned > 0 else {
-            imageStore.purgeTransientCaches(purgeThumbnailsImmediately: true)
-            return
-        }
-
         hide()
-
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            NSApp.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = "确认清空 \(unpinned) 条历史记录？"
-            if pinned > 0 {
-                alert.informativeText = "已收藏的 \(pinned) 条记录将会保留，其余未收藏条目及对应本地图片缓存将被永久删除，此操作不可撤销。"
-            } else {
-                alert.informativeText = "全部历史记录及已保存的本地图片缓存将被永久删除，此操作不可撤销。"
-            }
-            let clearBtn = alert.addButton(withTitle: "清空历史")
-            clearBtn.hasDestructiveAction = true
-            clearBtn.keyEquivalent = ""
-            let cancelBtn = alert.addButton(withTitle: "取消")
-            cancelBtn.keyEquivalent = "\u{1b}"
-
-            if alert.runModal() == .alertFirstButtonReturn {
-                self.onBeforeDestructiveClear?()
-                let deleted = self.historyStore.clearUnpinned()
-                for media in deleted {
-                    self.imageStore.deleteFiles(imageFilename: media.imageFilename, thumbnailFilename: media.thumbnailFilename)
-                }
-                self.imageStore.purgeTransientCaches(purgeThumbnailsImmediately: true)
-            }
-        }
+        onClearUnpinnedRequested?()
     }
 
     @objc private func preferencesClicked() {
@@ -1607,7 +1670,13 @@ public final class PopupPanelController: NSObject, NSTableViewDataSource, NSTabl
             cell = ClipItemCellView()
             cell.identifier = ClipItemCellView.identifier
         }
-        cell.configure(item: items[row], rowIndex: row, imageStore: imageStore)
+        cell.configure(
+            item: items[row],
+            rowIndex: row,
+            imageStore: imageStore,
+            fileIconCache: fileIconCache,
+            ioQueue: cellIOQueue
+        )
         return cell
     }
 }

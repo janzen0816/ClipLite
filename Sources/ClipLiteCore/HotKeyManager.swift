@@ -2,20 +2,6 @@ import AppKit
 import Carbon
 import Foundation
 
-public struct HotKeyPreset: Equatable {
-    public let title: String
-    public let keyCode: UInt32
-    public let modifiers: UInt32
-
-    public static let allPresets: [HotKeyPreset] = [
-        HotKeyPreset(title: "⌃V（Control + V，默认）", keyCode: UInt32(kVK_ANSI_V), modifiers: UInt32(controlKey)),
-        HotKeyPreset(title: "⇧⌘C（Shift + Command + C）", keyCode: UInt32(kVK_ANSI_C), modifiers: UInt32(cmdKey | shiftKey)),
-        HotKeyPreset(title: "⌥⌘C（Option + Command + C）", keyCode: UInt32(kVK_ANSI_C), modifiers: UInt32(cmdKey | optionKey)),
-        HotKeyPreset(title: "⌥V（Option + V）", keyCode: UInt32(kVK_ANSI_V), modifiers: UInt32(optionKey)),
-        HotKeyPreset(title: "⌃⌥V（Control + Option + V）", keyCode: UInt32(kVK_ANSI_V), modifiers: UInt32(controlKey | optionKey))
-    ]
-}
-
 /// Global hotkey manager backed by Carbon RegisterEventHotKey.
 /// Does not require Accessibility permission to summon the clipboard panel.
 public final class HotKeyManager {
@@ -139,8 +125,79 @@ public final class HotKeyManager {
         case kVK_ANSI_X: return "X"
         case kVK_ANSI_Y: return "Y"
         case kVK_ANSI_Z: return "Z"
-        case kVK_Space: return "Space"
+        case kVK_ANSI_0: return "0"
+        case kVK_ANSI_1: return "1"
+        case kVK_ANSI_2: return "2"
+        case kVK_ANSI_3: return "3"
+        case kVK_ANSI_4: return "4"
+        case kVK_ANSI_5: return "5"
+        case kVK_ANSI_6: return "6"
+        case kVK_ANSI_7: return "7"
+        case kVK_ANSI_8: return "8"
+        case kVK_ANSI_9: return "9"
+        case kVK_ANSI_Keypad0: return "小键盘0"
+        case kVK_ANSI_Keypad1: return "小键盘1"
+        case kVK_ANSI_Keypad2: return "小键盘2"
+        case kVK_ANSI_Keypad3: return "小键盘3"
+        case kVK_ANSI_Keypad4: return "小键盘4"
+        case kVK_ANSI_Keypad5: return "小键盘5"
+        case kVK_ANSI_Keypad6: return "小键盘6"
+        case kVK_ANSI_Keypad7: return "小键盘7"
+        case kVK_ANSI_Keypad8: return "小键盘8"
+        case kVK_ANSI_Keypad9: return "小键盘9"
+        case kVK_ANSI_KeypadDecimal: return "小键盘."
+        case kVK_ANSI_KeypadMultiply: return "小键盘*"
+        case kVK_ANSI_KeypadPlus: return "小键盘+"
+        case kVK_ANSI_KeypadClear: return "⌧"
+        case kVK_ANSI_KeypadDivide: return "小键盘/"
+        case kVK_ANSI_KeypadEnter: return "⌤"
+        case kVK_ANSI_KeypadMinus: return "小键盘-"
+        case kVK_ANSI_KeypadEquals: return "小键盘="
+        case kVK_ANSI_Minus: return "-"
+        case kVK_ANSI_Equal: return "="
+        case kVK_ANSI_LeftBracket: return "["
+        case kVK_ANSI_RightBracket: return "]"
+        case kVK_ANSI_Backslash: return "\\"
+        case kVK_ANSI_Semicolon: return ";"
+        case kVK_ANSI_Quote: return "'"
+        case kVK_ANSI_Comma: return ","
+        case kVK_ANSI_Period: return "."
+        case kVK_ANSI_Slash: return "/"
         case kVK_ANSI_Grave: return "`"
+        case kVK_Space: return "Space"
+        case kVK_Return: return "↩"
+        case kVK_Tab: return "⇥"
+        case kVK_Delete: return "⌫"
+        case kVK_ForwardDelete: return "⌦"
+        case kVK_Escape: return "⎋"
+        case kVK_LeftArrow: return "←"
+        case kVK_RightArrow: return "→"
+        case kVK_UpArrow: return "↑"
+        case kVK_DownArrow: return "↓"
+        case kVK_Home: return "↖"
+        case kVK_End: return "↘"
+        case kVK_PageUp: return "⇞"
+        case kVK_PageDown: return "⇟"
+        case kVK_F1: return "F1"
+        case kVK_F2: return "F2"
+        case kVK_F3: return "F3"
+        case kVK_F4: return "F4"
+        case kVK_F5: return "F5"
+        case kVK_F6: return "F6"
+        case kVK_F7: return "F7"
+        case kVK_F8: return "F8"
+        case kVK_F9: return "F9"
+        case kVK_F10: return "F10"
+        case kVK_F11: return "F11"
+        case kVK_F12: return "F12"
+        case kVK_F13: return "F13"
+        case kVK_F14: return "F14"
+        case kVK_F15: return "F15"
+        case kVK_F16: return "F16"
+        case kVK_F17: return "F17"
+        case kVK_F18: return "F18"
+        case kVK_F19: return "F19"
+        case kVK_F20: return "F20"
         default: return "#\(keyCode)"
         }
     }

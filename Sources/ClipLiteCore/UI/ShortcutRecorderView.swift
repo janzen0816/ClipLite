@@ -15,6 +15,12 @@ public final class ShortcutRecorderView: NSView {
     public var hasShortcut: Bool {
         didSet { updateDisplay() }
     }
+    public var hasConflict: Bool = false {
+        didSet {
+            updateAppearance()
+            updateDisplay()
+        }
+    }
     /// Return true if hotkey registration succeeded; return false if conflicted with another app.
     public var onShortcutChanged: ((UInt32, UInt32) -> Bool)?
     /// Called when the user clicks the clear (⊗) button to delete the shortcut.
@@ -221,6 +227,9 @@ public final class ShortcutRecorderView: NSView {
         if isRecording {
             backgroundBox.borderWidth = 2.0
             backgroundBox.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.85)
+        } else if hasConflict && hasShortcut {
+            backgroundBox.borderWidth = 1.25
+            backgroundBox.borderColor = NSColor.systemOrange.withAlphaComponent(0.80)
         } else {
             backgroundBox.borderWidth = 0.75
             backgroundBox.borderColor = NSColor.labelColor.withAlphaComponent(0.14)
@@ -229,7 +238,7 @@ public final class ShortcutRecorderView: NSView {
 
     private func updateDisplay(liveModifiers: UInt32? = nil) {
         let activeMods = liveModifiers ?? (hasShortcut ? modifiers : 0)
-        let activeColor = NSColor.controlAccentColor
+        let activeColor = (hasConflict && hasShortcut && !isRecording) ? NSColor.systemOrange : NSColor.controlAccentColor
         let inactiveColor = NSColor.tertiaryLabelColor.withAlphaComponent(0.45)
 
         let font = NSFont.systemFont(ofSize: 13.5, weight: .medium)

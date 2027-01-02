@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import ClipLiteCore
 import Foundation
 import ImageIO
@@ -656,4 +657,111 @@ let partialBatchItem = ClipItem(
 let batchStatus = PasteService.inspectFileAvailability(for: partialBatchItem)
 check(batchStatus.existing.count == 1 && batchStatus.missing.count == 1, "inspectFileAvailability must detect 1 existing and 1 missing file")
 print("PASS: UpdateChecker semver comparison & batch file availability inspection")
+
+// 17. Test extended hotkey names, single-pass HTML entities, <head> charset injection,
+//     1x/2x backingScale preview sizing, multi-keyword search, and SQLite VACUUM space reclamation
+check(
+    HotKeyManager.formatShortcut(keyCode: UInt32(kVK_ANSI_1), modifiers: UInt32(controlKey)) == "⌃1",
+    "Digit hotkey must format cleanly instead of #code"
+)
+check(
+    HotKeyManager.formatShortcut(keyCode: UInt32(kVK_ANSI_Semicolon), modifiers: UInt32(optionKey | cmdKey)) == "⌥⌘;",
+    "Punctuation hotkey must format cleanly"
+)
+check(
+    HotKeyManager.formatShortcut(keyCode: UInt32(kVK_F5), modifiers: UInt32(shiftKey)) == "⇧F5",
+    "Function key hotkey must format cleanly"
+)
+check(
+    HotKeyManager.formatShortcut(keyCode: UInt32(kVK_UpArrow), modifiers: UInt32(controlKey | optionKey)) == "⌃⌥↑",
+    "Arrow key hotkey must format cleanly"
+)
+
+check(
+    ClipboardMonitor.decodeBasicHTMLEntities("&#38;lt;div&amp;gt; &amp;amp; &#x3C;") == "&lt;div&gt; &amp; <",
+    "HTML entity decoder must run in a single pass without double-decoding &#38;lt; or &amp;amp;"
+)
+
+let fullDocHTML = "<!DOCTYPE html><html><head><title>Doc</title></head><body><p>Hello</p></body></html>"
+let injectedFullDoc = PasteService.ensureUTF8Charset(in: fullDocHTML)
+check(
+    injectedFullDoc.hasPrefix("<!DOCTYPE html><html><head><meta charset=\"utf-8\">"),
+    "ensureUTF8Charset must inject inside <head> rather than before <!DOCTYPE html>"
+)
+check(
+    PasteService.ensureUTF8Charset(in: "<p>Fragment</p>") == "<meta charset=\"utf-8\"><p>Fragment</p>",
+    "ensureUTF8Charset must prepend meta tag for head-less HTML fragments"
+)
+
+let sampleVisible = NSRect(x: 0, y: 0, width: 1920, height: 1080)
+let sampleAnchor = NSRect(x: 600, y: 300, width: 370, height: 550)
+let size2x = PreviewPanelController.computeImagePanelSize(
+    width: 800,
+    height: 600,
+    anchorFrame: sampleAnchor,
+    visibleFrame: sampleVisible,
+    backingScale: 2.0
+)
+let size1x = PreviewPanelController.computeImagePanelSize(
+    width: 800,
+    height: 600,
+    anchorFrame: sampleAnchor,
+    visibleFrame: sampleVisible,
+    backingScale: 1.0
+)
+check(size2x == NSSize(width: 420, height: 342), "800x600 on 2x Retina must render as 400x300 + chrome")
+check(size1x == NSSize(width: 580, height: 462), "800x600 on 1x external display must scale to 560x420 + chrome without shrinking by half")
+
+let searchVacStore = try HistoryStore(databaseURL: tempDir.appendingPathComponent("search-vacuum.sqlite"))
+let codeSnippet = ClipItem(
+    kind: .text,
+    title: "func fetchLatestRelease()",
+    textContent: "func fetchLatestRelease() {\n    let config = URLSessionConfiguration.ephemeral\n    config.timeoutIntervalForRequest = 10\n}",
+    contentHash: "multi_kw_1"
+)
+_ = searchVacStore.upsert(codeSnippet, maxUnpinned: 20)
+check(
+    searchVacStore.fetchItems(searchQuery: "URLSession 10").count == 1,
+    "Multi-keyword search must match non-adjacent tokens across lines"
+)
+check(
+    searchVacStore.fetchItems(searchQuery: "timeout fetchLatest").count == 1,
+    "Out-of-order multi-keyword search across title and body must match"
+)
+check(
+    searchVacStore.fetchItems(searchQuery: "URLSession missingkeyword").isEmpty,
+    "Multi-keyword intersection must reject partial misses"
+)
+
+let bulkyChunk = String(repeating: "ClipLiteVacuumPayload0123456789\n", count: 12_000)
+for idx in 0..<4 {
+    _ = searchVacStore.upsert(
+        ClipItem(kind: .text, title: "Bulk \(idx)", textContent: "\(bulkyChunk)-\(idx)", contentHash: "bulk_\(idx)"),
+        maxUnpinned: 20
+    )
+}
+let bloatedDBBytes = searchVacStore.databaseDiskUsageBytes()
+check(bloatedDBBytes > 800_000, "Database with bulky texts should exceed 800 KB before clear (got \(bloatedDBBytes))")
+let clearStatus = searchVacStore.clearAllWithStatus()
+let reclaimedDBBytes = searchVacStore.databaseDiskUsageBytes()
+check(
+    clearStatus.succeeded && searchVacStore.totalCount() == 0 && reclaimedDBBytes < 100_000,
+    "clearAllWithStatus must truncate WAL and VACUUM database down below 100 KB (got \(reclaimedDBBytes))"
+)
+
+if let cacheTestSaved = imageStore.saveImage(data: makeSyntheticPNG(width: 400, height: 400), id: UUID()) {
+    imageStore.purgeTransientCaches(purgeThumbnailsImmediately: true)
+    check(
+        imageStore.cachedThumbnail(thumbnailFilename: cacheTestSaved.thumbnailFilename, fallbackImageFilename: cacheTestSaved.imageFilename) == nil,
+        "cachedThumbnail must return nil without disk I/O after cache purge"
+    )
+    _ = imageStore.loadThumbnail(thumbnailFilename: cacheTestSaved.thumbnailFilename, fallbackImageFilename: cacheTestSaved.imageFilename)
+    check(
+        imageStore.cachedThumbnail(thumbnailFilename: cacheTestSaved.thumbnailFilename, fallbackImageFilename: cacheTestSaved.imageFilename) != nil,
+        "cachedThumbnail must hit in memory after loadThumbnail"
+    )
+} else {
+    check(false, "saveImage failed for cachedThumbnail test")
+}
+print("PASS: Extended hotkeys, single-pass HTML entities, <head> charset, 1x/2x scaling, multi-keyword search & VACUUM")
 print("ALL SELF-TESTS PASSED!")

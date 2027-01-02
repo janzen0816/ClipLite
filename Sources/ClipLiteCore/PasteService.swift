@@ -275,12 +275,28 @@ public final class PasteService {
         }
     }
 
-    private static func ensureUTF8Charset(in html: String) -> String {
-        let lower = html.prefix(512).lowercased()
-        if lower.contains("charset=") {
+    public static func ensureUTF8Charset(in html: String) -> String {
+        let scanPrefix = String(html.prefix(4096))
+        if scanPrefix.lowercased().contains("charset=") {
             return html
         }
-        return "<meta charset=\"utf-8\">" + html
+        let metaTag = "<meta charset=\"utf-8\">"
+        if let headMatch = scanPrefix.range(of: "<head\\b[^>]*>", options: [.regularExpression, .caseInsensitive]) {
+            var copy = html
+            copy.insert(contentsOf: metaTag, at: headMatch.upperBound)
+            return copy
+        }
+        if let htmlMatch = scanPrefix.range(of: "<html\\b[^>]*>", options: [.regularExpression, .caseInsensitive]) {
+            var copy = html
+            copy.insert(contentsOf: "<head>\(metaTag)</head>", at: htmlMatch.upperBound)
+            return copy
+        }
+        if let doctypeMatch = scanPrefix.range(of: "<!doctype\\b[^>]*>", options: [.regularExpression, .caseInsensitive]) {
+            var copy = html
+            copy.insert(contentsOf: metaTag, at: doctypeMatch.upperBound)
+            return copy
+        }
+        return metaTag + html
     }
 
     private static func sendCommandV() {

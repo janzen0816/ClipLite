@@ -224,10 +224,17 @@ public final class PreviewPanelController {
             imageView.isHidden = false
             imageView.image = nil
 
-            let targetSize = computeImagePanelSize(
+            let targetScreen = Self.resolveScreen(for: anchorFrame)
+            let visible = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let backingScale = max(1.0, targetScreen?.backingScaleFactor ?? 2.0)
+            let maxPreviewPixels = Int(ceil(560.0 * backingScale))
+
+            let targetSize = Self.computeImagePanelSize(
                 width: item.imageWidth,
                 height: item.imageHeight,
-                anchorFrame: anchorFrame
+                anchorFrame: anchorFrame,
+                visibleFrame: visible,
+                backingScale: backingScale
             )
             metaLabel.stringValue = "\(item.imageFormatLabel) · \(item.formattedImageMeta) · \(Self.relativeTimeString(from: item.lastUsedAt))"
             positionPanel(size: targetSize, beside: anchorFrame, preserveHeightOnWidthClamp: false)
@@ -236,7 +243,11 @@ public final class PreviewPanelController {
             let expectedID = item.id
             previewLoadQueue.async { [weak self] in
                 guard let self else { return }
-                let loaded = self.imageStore.loadPreviewImage(imageFilename: filename, maxPixelSize: 1120)
+                let loaded = self.imageStore.loadPreviewImage(
+                    imageFilename: filename,
+                    maxPixelSize: maxPreviewPixels,
+                    backingScale: backingScale
+                )
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.currentItemID == expectedID, self.panel.isVisible else { return }
                     self.imageView.image = loaded
@@ -288,14 +299,18 @@ public final class PreviewPanelController {
             let expectedID = item.id
             let paths = item.filePaths
             let relativeCopied = Self.relativeTimeString(from: item.lastUsedAt)
+            let targetScreen = Self.resolveScreen(for: anchorFrame)
+            let backingScale = max(1.0, targetScreen?.backingScaleFactor ?? 2.0)
+            let maxPreviewPixels = Int(ceil(560.0 * backingScale))
+
             metaLabel.stringValue = paths.count == 1
                 ? "访达 · \(relativeCopied)"
                 : "访达 · 共 \(paths.count) 项 · \(relativeCopied)"
             textView.string = ""
             if item.isSingleImageFile, item.imageWidth > 0, item.imageHeight > 0 {
                 let dynamicSize = computeFileCoverPanelSize(
-                    pixelWidth: item.imageWidth,
-                    pixelHeight: item.imageHeight,
+                    logicalWidth: CGFloat(item.imageWidth) / backingScale,
+                    logicalHeight: CGFloat(item.imageHeight) / backingScale,
                     anchorFrame: anchorFrame
                 )
                 positionPanel(size: dynamicSize, beside: anchorFrame, preserveHeightOnWidthClamp: false)
@@ -305,7 +320,6 @@ public final class PreviewPanelController {
             }
             panel.orderFront(nil)
 
-            let backingScale = panel.screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
             let qlMaxHeight = max(PopupPanelController.maxPopupHeight, anchorFrame.height) - 42
             let qlTargetSize = CGSize(width: 560, height: max(240, qlMaxHeight))
             previewLoadQueue.async { [weak self] in
@@ -331,7 +345,11 @@ public final class PreviewPanelController {
                         singleFileURL = url
                         if ClipItem.isImageFilePath(path) {
                             standaloneImageDims = ImageStore.readUprightImageDimensions(at: url)
-                            standaloneImageCover = ImageStore.loadStandaloneCoverImage(at: url, maxPixelSize: 1120)
+                            standaloneImageCover = ImageStore.loadStandaloneCoverImage(
+                                at: url,
+                                maxPixelSize: maxPreviewPixels,
+                                backingScale: backingScale
+                            )
                         } else {
                             shouldRequestQuickLook = true
                         }
@@ -344,11 +362,11 @@ public final class PreviewPanelController {
                     self.metaLabel.stringValue = summary.metaLine
 
                     if let cover = standaloneImageCover {
-                        let w = standaloneImageDims?.width ?? Int(cover.size.width * 2)
-                        let h = standaloneImageDims?.height ?? Int(cover.size.height * 2)
+                        let logicalW = standaloneImageDims.map { CGFloat($0.width) / backingScale } ?? cover.size.width
+                        let logicalH = standaloneImageDims.map { CGFloat($0.height) / backingScale } ?? cover.size.height
                         let dynamicSize = self.computeFileCoverPanelSize(
-                            pixelWidth: w,
-                            pixelHeight: h,
+                            logicalWidth: logicalW,
+                            logicalHeight: logicalH,
                             anchorFrame: self.currentAnchorFrame
                         )
                         self.fileCoverImageView.image = cover
@@ -441,11 +459,9 @@ public final class PreviewPanelController {
                     self.activeQLRequest = nil
                 }
                 guard self.currentItemID == expectedID, self.panel.isVisible, let coverImage else { return }
-                let coverPixelW = Int(round(coverImage.size.width * 2.0))
-                let coverPixelH = Int(round(coverImage.size.height * 2.0))
                 let dynamicSize = self.computeFileCoverPanelSize(
-                    pixelWidth: coverPixelW,
-                    pixelHeight: coverPixelH,
+                    logicalWidth: coverImage.size.width,
+                    logicalHeight: coverImage.size.height,
                     anchorFrame: self.currentAnchorFrame
                 )
                 self.fileCoverImageView.image = coverImage
@@ -464,9 +480,12 @@ public final class PreviewPanelController {
         } else {
             displayText = text
         }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 2.5
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 13),
-            .foregroundColor: NSColor.labelColor
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: paragraph
         ]
         return NSAttributedString(string: displayText, attributes: attrs)
     }
@@ -769,15 +788,23 @@ public final class PreviewPanelController {
         return (result, footerParts.joined(separator: " · "))
     }
 
-    private func computeImagePanelSize(width: Int, height: Int, anchorFrame: NSRect) -> NSSize {
-        let verticalChrome: CGFloat = 42
+    private static func resolveScreen(for anchorFrame: NSRect) -> NSScreen? {
         let anchorCenter = NSPoint(x: anchorFrame.midX, y: anchorFrame.midY)
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(anchorCenter) })
+        return NSScreen.screens.first(where: { $0.frame.contains(anchorCenter) })
             ?? NSScreen.screens.first(where: { $0.frame.intersects(anchorFrame) })
             ?? NSScreen.main
-        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    }
 
-        let maxPanelH = min(visible.height - 24, max(PopupPanelController.maxPopupHeight, anchorFrame.height))
+    public static func computeImagePanelSize(
+        width: Int,
+        height: Int,
+        anchorFrame: NSRect,
+        visibleFrame: NSRect,
+        backingScale: CGFloat = 2.0
+    ) -> NSSize {
+        let verticalChrome: CGFloat = 42
+        let scaleFactor = max(1.0, backingScale)
+        let maxPanelH = min(visibleFrame.height - 24, max(PopupPanelController.maxPopupHeight, anchorFrame.height))
         let maxW: CGFloat = 560
         let maxH: CGFloat = max(240, maxPanelH - verticalChrome)
         let minW: CGFloat = 260
@@ -787,9 +814,9 @@ public final class PreviewPanelController {
             return NSSize(width: 360, height: 240)
         }
 
-        // Convert physical pixels to logical Retina points, then scale down proportionally within max bounds.
-        var drawW = CGFloat(width) / 2.0
-        var drawH = CGFloat(height) / 2.0
+        // Convert physical pixels to logical points using the target monitor's real backingScaleFactor.
+        var drawW = CGFloat(width) / scaleFactor
+        var drawH = CGFloat(height) / scaleFactor
         let scale = min(1.0, min(maxW / drawW, maxH / drawH))
         drawW *= scale
         drawH *= scale
@@ -800,16 +827,12 @@ public final class PreviewPanelController {
     }
 
     /// Computes dynamic panel size for Finder items with visual covers (images, videos, PDFs, docs)
-    /// using the exact same image-area budget as clipboard images plus the compact metadata strip below.
-    private func computeFileCoverPanelSize(pixelWidth: Int, pixelHeight: Int, anchorFrame: NSRect) -> NSSize {
+    /// from logical point dimensions using the exact same image-area budget as clipboard images.
+    private func computeFileCoverPanelSize(logicalWidth: CGFloat, logicalHeight: CGFloat, anchorFrame: NSRect) -> NSSize {
         let horizontalChrome: CGFloat = 32
         let verticalChrome: CGFloat = 137
 
-        let anchorCenter = NSPoint(x: anchorFrame.midX, y: anchorFrame.midY)
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(anchorCenter) })
-            ?? NSScreen.screens.first(where: { $0.frame.intersects(anchorFrame) })
-            ?? NSScreen.main
-        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = Self.resolveScreen(for: anchorFrame)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
         let maxW: CGFloat = 560
         let maxScreenCoverH = max(240, visible.height - verticalChrome - 24)
@@ -818,12 +841,12 @@ public final class PreviewPanelController {
         let minPanelW: CGFloat = 340
         let minCoverH: CGFloat = 160
 
-        guard pixelWidth > 0 && pixelHeight > 0 else {
+        guard logicalWidth > 0 && logicalHeight > 0 else {
             return NSSize(width: 420, height: max(anchorFrame.height, 360))
         }
 
-        var drawW = CGFloat(pixelWidth) / 2.0
-        var drawH = CGFloat(pixelHeight) / 2.0
+        var drawW = logicalWidth
+        var drawH = logicalHeight
         let scale = min(1.0, min(maxW / drawW, maxH / drawH))
         drawW *= scale
         drawH *= scale

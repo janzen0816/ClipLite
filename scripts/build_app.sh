@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="ClipLite"
 BUNDLE_ID="dev.cliplite.app"
-APP_VERSION="${CLIPLITE_VERSION:-1.2.2}"
-BUILD_NUMBER="${CLIPLITE_BUILD_NUMBER:-5}"
+APP_VERSION="${CLIPLITE_VERSION:-1.3.0}"
+BUILD_NUMBER="${CLIPLITE_BUILD_NUMBER:-6}"
 TARGET_ARCH="${CLIPLITE_ARCH:-$(uname -m)}"
 DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/$APP_NAME.app"
@@ -58,6 +58,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
     <string>$APP_VERSION</string>
     <key>CFBundleVersion</key>
     <string>$BUILD_NUMBER</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>

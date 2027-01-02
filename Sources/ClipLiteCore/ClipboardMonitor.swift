@@ -1,16 +1,22 @@
 import AppKit
 import CryptoKit
 import Foundation
+import ImageIO
 import UniformTypeIdentifiers
 
 public final class ClipboardMonitor {
+    /// Hard ceiling (60 MB) on raw clipboard bitmap payloads so copying multi-hundred-MB uncompressed
+    /// PSD/TIFF layers in photo editors never spikes transient RAM (normal system Cmd+V is unaffected).
+    public static let maxRawImageBytes = 60 * 1024 * 1024
+
     private let historyStore: HistoryStore
     private let imageStore: ImageStore
     private let settings: AppSettings
 
     private var timer: Timer?
     private var lastChangeCount: Int
-    private var expectedInternalChangeCount: Int?
+    private let epochLock = NSLock()
+    private var clearEpoch: UInt64 = 0
     private let captureQueue = DispatchQueue(label: "dev.cliplite.clipboard.capture", qos: .utility)
 
     public var onHistoryChanged: (() -> Void)?
@@ -57,18 +63,20 @@ public final class ClipboardMonitor {
 
     /// Call immediately after ClipLite writes an item back to NSPasteboard.general so it won't re-capture it.
     public func markInternalWrite(changeCount: Int) {
-        expectedInternalChangeCount = changeCount
         lastChangeCount = changeCount
     }
 
-    /// Call before destructive history clear so any unpolled pasteboard change from before the clear
-    /// will not reappear on the next 0.4s poll tick.
+    /// Call before destructive history clear so any unpolled pasteboard change or delayed Universal Clipboard
+    /// retry from before the clear will not reappear afterwards.
     public func skipCurrentPasteboardChangeCount() {
-        let current = NSPasteboard.general.changeCount
-        lastChangeCount = current
-        if expectedInternalChangeCount == current {
-            expectedInternalChangeCount = nil
+        epochLock.withLock {
+            clearEpoch &+= 1
         }
+        lastChangeCount = NSPasteboard.general.changeCount
+    }
+
+    private func currentClearEpoch() -> UInt64 {
+        epochLock.withLock { clearEpoch }
     }
 
     private func pollPasteboard() {
@@ -77,11 +85,6 @@ public final class ClipboardMonitor {
         guard currentCount != lastChangeCount else { return }
         let previousCount = lastChangeCount
         lastChangeCount = currentCount
-
-        if let expected = expectedInternalChangeCount, expected == currentCount {
-            expectedInternalChangeCount = nil
-            return
-        }
 
         // Skip concealed / password manager entries.
         let declaredTypes = pasteboard.types ?? []
@@ -128,6 +131,9 @@ public final class ClipboardMonitor {
                 if let imageData = pasteboard.data(forType: imageType), !imageData.isEmpty {
                     guard pasteboard.changeCount == currentCount else {
                         lastChangeCount = previousCount
+                        return
+                    }
+                    guard imageData.count <= Self.maxRawImageBytes else {
                         return
                     }
                     captureImage(rawData: imageData)
@@ -360,34 +366,74 @@ public final class ClipboardMonitor {
             || path.hasPrefix("/private/tmp/")
     }
 
+    private static let universalClipboardBackoffDelays: [TimeInterval] = [0.10, 0.25, 0.50, 0.80, 0.90]
+
     private func captureImageFiles(urls: [URL]) {
         let maxCount = settings.maxHistoryCount
-        let boundedURLs = Array(urls.prefix(10))
-        captureQueue.async { [weak self] in
-            guard let self else { return }
-            for url in boundedURLs {
-                var loadedData: Data?
-                // Brief retry in case Universal Clipboard is still finishing its wireless write to disk.
-                for attempt in 0..<4 {
-                    if let data = try? Data(contentsOf: url), !data.isEmpty {
-                        loadedData = data
-                        break
-                    }
-                    if attempt < 3 {
-                        Thread.sleep(forTimeInterval: 0.15)
-                    }
-                }
-                if let data = loadedData {
-                    self.saveCapturedImageOnQueue(rawData: data, maxCount: maxCount)
-                }
+        let expectedEpoch = currentClearEpoch()
+        for url in urls.prefix(10) {
+            captureQueue.async { [weak self] in
+                self?.attemptReadEphemeralImageFile(
+                    url: url,
+                    attempt: 0,
+                    maxCount: maxCount,
+                    expectedEpoch: expectedEpoch
+                )
             }
         }
     }
 
+    private func attemptReadEphemeralImageFile(
+        url: URL,
+        attempt: Int,
+        maxCount: Int,
+        expectedEpoch: UInt64
+    ) {
+        guard currentClearEpoch() == expectedEpoch else { return }
+
+        if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+           size > Self.maxRawImageBytes {
+            return
+        }
+
+        if let data = try? Data(contentsOf: url),
+           !data.isEmpty,
+           data.count <= Self.maxRawImageBytes,
+           Self.isCompleteImagePayload(data) {
+            saveCapturedImageOnQueue(rawData: data, maxCount: maxCount)
+            return
+        }
+
+        let delays = Self.universalClipboardBackoffDelays
+        guard attempt < delays.count else { return }
+        let delay = delays[attempt]
+        captureQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.attemptReadEphemeralImageFile(
+                url: url,
+                attempt: attempt + 1,
+                maxCount: maxCount,
+                expectedEpoch: expectedEpoch
+            )
+        }
+    }
+
+    private static func isCompleteImagePayload(_ data: Data) -> Bool {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [
+            kCGImageSourceShouldCache: false
+        ] as CFDictionary),
+              CGImageSourceGetCount(source) > 0 else {
+            return false
+        }
+        return CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete
+    }
+
     private func captureImage(rawData: Data) {
+        guard rawData.count <= Self.maxRawImageBytes else { return }
         let maxCount = settings.maxHistoryCount
+        let expectedEpoch = currentClearEpoch()
         captureQueue.async { [weak self] in
-            self?.saveCapturedImageOnQueue(rawData: rawData, maxCount: maxCount)
+            guard let self, self.currentClearEpoch() == expectedEpoch else { return }
+            self.saveCapturedImageOnQueue(rawData: rawData, maxCount: maxCount)
         }
     }
 
@@ -494,39 +540,45 @@ public final class ClipboardMonitor {
         return hasNonWhitespaceContent(text) ? text : nil
     }
 
-    private static func decodeBasicHTMLEntities(_ input: String) -> String {
-        guard input.contains("&") else { return input }
-        var s = input
+    private static let htmlEntityRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: "&(#x[0-9A-Fa-f]+|#[0-9]+|nbsp|lt|gt|quot|apos|amp);",
+        options: [.caseInsensitive]
+    )
 
-        if s.contains("&#"), let regex = try? NSRegularExpression(pattern: "&#(x[0-9A-Fa-f]+|[0-9]+);") {
-            let ns = s as NSString
-            let matches = regex.matches(in: s, range: NSRange(location: 0, length: ns.length))
-            if !matches.isEmpty {
-                let mutable = NSMutableString(string: s)
-                for match in matches.reversed() {
-                    let token = ns.substring(with: match.range(at: 1))
-                    let codePoint: UInt32?
-                    if token.hasPrefix("x") || token.hasPrefix("X") {
-                        codePoint = UInt32(token.dropFirst(), radix: 16)
-                    } else {
-                        codePoint = UInt32(token, radix: 10)
-                    }
-                    if let cp = codePoint, let scalar = UnicodeScalar(cp) {
-                        mutable.replaceCharacters(in: match.range, with: String(scalar))
-                    }
+    /// Single-pass HTML entity decoder so double-encoded sequences like `&#38;lt;` or `&amp;lt;`
+    /// decode strictly once to `&lt;` instead of being corrupted into `<`.
+    public static func decodeBasicHTMLEntities(_ input: String) -> String {
+        guard input.contains("&"), let regex = htmlEntityRegex else { return input }
+        let ns = input as NSString
+        let matches = regex.matches(in: input, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return input }
+
+        let mutable = NSMutableString(string: input)
+        for match in matches.reversed() {
+            let token = ns.substring(with: match.range(at: 1))
+            let lower = token.lowercased()
+            let replacement: String?
+            switch lower {
+            case "nbsp": replacement = " "
+            case "lt":   replacement = "<"
+            case "gt":   replacement = ">"
+            case "quot": replacement = "\""
+            case "apos": replacement = "'"
+            case "amp":  replacement = "&"
+            default:
+                if lower.hasPrefix("#x") {
+                    replacement = UInt32(lower.dropFirst(2), radix: 16).flatMap(UnicodeScalar.init).map(String.init)
+                } else if lower.hasPrefix("#") {
+                    replacement = UInt32(lower.dropFirst(1), radix: 10).flatMap(UnicodeScalar.init).map(String.init)
+                } else {
+                    replacement = nil
                 }
-                s = mutable as String
+            }
+            if let replacement {
+                mutable.replaceCharacters(in: match.range, with: replacement)
             }
         }
-
-        s = s
-            .replacingOccurrences(of: "&nbsp;", with: " ")
-            .replacingOccurrences(of: "&lt;", with: "<")
-            .replacingOccurrences(of: "&gt;", with: ">")
-            .replacingOccurrences(of: "&quot;", with: "\"")
-            .replacingOccurrences(of: "&apos;", with: "'")
-            .replacingOccurrences(of: "&amp;", with: "&")
-        return s
+        return mutable as String
     }
 
     private static func hasNonWhitespaceContent(_ text: String) -> Bool {

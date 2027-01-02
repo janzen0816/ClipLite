@@ -9,7 +9,7 @@ public final class ClipLiteAppDelegate: NSObject, NSApplicationDelegate {
     private var pasteService: PasteService!
     private var hotKeyManager: HotKeyManager!
     private var popupController: PopupPanelController!
-    private var preferencesController: PreferencesWindowController!
+    private var preferencesController: PreferencesWindowController?
 
     private var hasShownAccessibilityHint = false
     private var hotKeyRegisteredSuccessfully = false
@@ -56,18 +56,12 @@ public final class ClipLiteAppDelegate: NSObject, NSApplicationDelegate {
             settings: settings
         )
 
-        preferencesController = PreferencesWindowController(
-            settings: settings,
-            historyStore: historyStore,
-            imageStore: imageStore
-        )
-
         monitor.onHistoryChanged = { [weak self] in
             self?.popupController.refreshIfVisible()
         }
 
         popupController.onOpenPreferences = { [weak self] in
-            self?.preferencesController.showAndRefresh()
+            self?.openPreferencesWindow()
         }
 
         popupController.onQuitRequested = {
@@ -78,9 +72,8 @@ public final class ClipLiteAppDelegate: NSObject, NSApplicationDelegate {
             self?.promptAccessibilityOnceIfNeeded()
         }
 
-        popupController.onBeforeDestructiveClear = { [weak self] in
-            self?.monitor.drainCaptureQueueSync()
-            self?.monitor.skipCurrentPasteboardChangeCount()
+        popupController.onClearUnpinnedRequested = { [weak self] in
+            self?.confirmAndClearUnpinned()
         }
 
         popupController.onPasteFailed = { [weak self] item in
@@ -99,7 +92,31 @@ public final class ClipLiteAppDelegate: NSObject, NSApplicationDelegate {
             hotKeyRegisteredSuccessfully = false
         }
 
-        preferencesController.onHotKeyChanged = { [weak self] keyCode, modifiers in
+        applyMenuBarIconVisibility(settings.showMenuBarIcon)
+        monitor.start()
+    }
+
+    private func openPreferencesWindow() {
+        getOrCreatePreferencesController().showAndRefresh()
+    }
+
+    private func getOrCreatePreferencesController() -> PreferencesWindowController {
+        if let existing = preferencesController {
+            return existing
+        }
+        let settings = AppSettings.shared
+        let prefs = PreferencesWindowController(
+            settings: settings,
+            historyStore: historyStore,
+            imageStore: imageStore
+        )
+
+        prefs.isHotKeyConflictedProvider = { [weak self] in
+            guard let self else { return false }
+            return AppSettings.shared.hotKeyEnabled && !self.hotKeyRegisteredSuccessfully
+        }
+
+        prefs.onHotKeyChanged = { [weak self] keyCode, modifiers in
             guard let self else { return false }
             let ok = self.hotKeyManager.register(keyCode: keyCode, modifiers: modifiers)
             if ok {
@@ -126,7 +143,7 @@ public final class ClipLiteAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        preferencesController.onHotKeyCleared = { [weak self] in
+        prefs.onHotKeyCleared = { [weak self] in
             guard let self else { return }
             settings.hotKeyEnabled = false
             self.hotKeyManager.unregister()
@@ -134,7 +151,7 @@ public final class ClipLiteAppDelegate: NSObject, NSApplicationDelegate {
             self.updateStatusItemTooltip()
         }
 
-        preferencesController.onHotKeyRecordingChanged = { [weak self] isRecording in
+        prefs.onHotKeyRecordingChanged = { [weak self] isRecording in
             guard let self else { return }
             if isRecording {
                 self.hotKeyManager.unregister()
@@ -153,27 +170,37 @@ public final class ClipLiteAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        preferencesController.onMenuBarIconVisibilityChanged = { [weak self] visible in
+        prefs.onMenuBarIconVisibilityChanged = { [weak self] visible in
             self?.applyMenuBarIconVisibility(visible)
         }
 
-        preferencesController.onBeforeDestructiveClear = { [weak self] in
+        prefs.onBeforeDestructiveClear = { [weak self] in
             self?.monitor.drainCaptureQueueSync()
             self?.monitor.skipCurrentPasteboardChangeCount()
         }
 
-        preferencesController.onHistoryPruned = { [weak self] in
+        prefs.onHistoryPruned = { [weak self] in
             self?.popupController.refreshIfVisible()
         }
 
-        applyMenuBarIconVisibility(settings.showMenuBarIcon)
-        monitor.start()
+        prefs.onWindowClosed = { [weak self, weak prefs] in
+            // Defer release to the next runloop turn so NSWindow finishes its close teardown safely.
+            DispatchQueue.main.async {
+                guard let self, let prefs, self.preferencesController === prefs else { return }
+                guard prefs.window?.isVisible != true else { return }
+                prefs.window?.delegate = nil
+                self.preferencesController = nil
+            }
+        }
+
+        preferencesController = prefs
+        return prefs
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         // When the menu bar icon is hidden (or if the user forgot their hotkey), reopening ClipLite.app
         // from Applications or Spotlight opens Settings so the user can never be locked out.
-        preferencesController?.showAndRefresh()
+        openPreferencesWindow()
         return true
     }
 
@@ -328,12 +355,12 @@ public final class ClipLiteAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func menuOpenPreferences() {
-        preferencesController.showAndRefresh()
+        openPreferencesWindow()
     }
 
     @objc private func menuHideStatusItem() {
         AppSettings.shared.showMenuBarIcon = false
-        preferencesController.refreshIfVisible()
+        preferencesController?.refreshIfVisible()
         // Defer removal to the next runloop turn so the currently active status menu finishes closing cleanly.
         DispatchQueue.main.async { [weak self] in
             self?.applyMenuBarIconVisibility(false)
@@ -341,6 +368,10 @@ public final class ClipLiteAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func menuClearUnpinned() {
+        confirmAndClearUnpinned()
+    }
+
+    private func confirmAndClearUnpinned() {
         let total = historyStore.totalCount()
         let pinned = historyStore.pinnedCount()
         let unpinned = max(0, total - pinned)
@@ -374,6 +405,7 @@ public final class ClipLiteAppDelegate: NSObject, NSApplicationDelegate {
                     self.imageStore.deleteFiles(imageFilename: media.imageFilename, thumbnailFilename: media.thumbnailFilename)
                 }
                 self.imageStore.purgeTransientCaches(purgeThumbnailsImmediately: true)
+                self.popupController.refreshIfVisible()
                 self.preferencesController?.refreshIfVisible()
             }
         }

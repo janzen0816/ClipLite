@@ -47,9 +47,14 @@ public final class ImageStore {
         previewCache.totalCostLimit = 10 * 1024 * 1024 // 10 MB max
     }
 
+    /// Maximum pixel dimension when transcoding non-native clipboard bitmaps (TIFF/HEIC/BMP) to PNG/JPEG,
+    /// bounding peak uncompressed bitmap allocation during transcoding.
+    public static let maxTranscodeDimension = 8192
+
     /// Saves raw image data (PNG/TIFF/JPEG) to disk and creates a tiny downsampled thumbnail on disk.
     /// Does NOT retain any decoded NSImage in RAM.
     public func saveImage(data: Data, id: UUID) -> SavedImageInfo? {
+        guard data.count <= ClipboardMonitor.maxRawImageBytes else { return nil }
         return autoreleasepool {
             guard let source = CGImageSourceCreateWithData(data as CFData, [
                 kCGImageSourceShouldCache: false
@@ -64,9 +69,10 @@ public final class ImageStore {
 
             let orientation = (properties?[kCGImagePropertyOrientation] as? Int) ?? 1
             let swapsDimensions = (5...8).contains(orientation)
-            let width = swapsDimensions ? rawHeight : rawWidth
-            let height = swapsDimensions ? rawWidth : rawHeight
+            var width = swapsDimensions ? rawHeight : rawWidth
+            var height = swapsDimensions ? rawWidth : rawHeight
             let maxDimension = max(rawWidth, rawHeight)
+            let cappedDimension = min(maxDimension, Self.maxTranscodeDimension)
 
             let sourceType = CGImageSourceGetType(source) as String?
             let imageFilename: String
@@ -81,18 +87,32 @@ public final class ImageStore {
             } else if sourceType == UTType.heic.identifier || sourceType == UTType.heif.identifier {
                 // Convert iPhone HEIC/HEIF photos to widely compatible, compact upright JPEG.
                 imageFilename = "\(id.uuidString).jpg"
-                guard let cgImage = createUprightFullCGImage(from: source, maxDimension: maxDimension, orientation: orientation),
+                guard let cgImage = createUprightFullCGImage(
+                    from: source,
+                    rawMaxDimension: maxDimension,
+                    targetMaxDimension: cappedDimension,
+                    orientation: orientation
+                ),
                       let jpegData = encodeCGImage(cgImage, type: UTType.jpeg.identifier as CFString, quality: 0.90) else {
                     return nil
                 }
+                width = cgImage.width
+                height = cgImage.height
                 finalBytes = jpegData
             } else {
                 // Convert TIFF or other clipboard bitmap formats to compact upright PNG once.
                 imageFilename = "\(id.uuidString).png"
-                guard let cgImage = createUprightFullCGImage(from: source, maxDimension: maxDimension, orientation: orientation),
+                guard let cgImage = createUprightFullCGImage(
+                    from: source,
+                    rawMaxDimension: maxDimension,
+                    targetMaxDimension: cappedDimension,
+                    orientation: orientation
+                ),
                       let pngData = encodeCGImage(cgImage, type: UTType.png.identifier as CFString, quality: nil) else {
                     return nil
                 }
+                width = cgImage.width
+                height = cgImage.height
                 finalBytes = pngData
             }
 
@@ -127,6 +147,12 @@ public final class ImageStore {
                 byteSize: finalBytes.count
             )
         }
+    }
+
+    /// Pure in-memory cache lookup for list cells (zero disk I/O).
+    public func cachedThumbnail(thumbnailFilename: String?, fallbackImageFilename: String?) -> NSImage? {
+        guard let key = thumbnailFilename ?? fallbackImageFilename else { return nil }
+        return thumbnailCache.object(forKey: key as NSString)
     }
 
     /// Loads tiny thumbnail for table row display (cached with strict limit).
@@ -171,10 +197,12 @@ public final class ImageStore {
         }
     }
 
-    /// Loads a bounded-resolution preview image (max 960px) on demand from disk.
+    /// Loads a bounded-resolution preview image on demand from disk, scaled accurately for the target screen's backingScaleFactor.
     /// Never decodes an entire 4K/6K screenshot into uncompressed RAM.
-    public func loadPreviewImage(imageFilename: String, maxPixelSize: Int = 960) -> NSImage? {
-        let cacheKey = "\(imageFilename)@\(maxPixelSize)"
+    public func loadPreviewImage(imageFilename: String, maxPixelSize: Int = 960, backingScale: CGFloat = 2.0) -> NSImage? {
+        let scale = max(1.0, backingScale)
+        let scaleTag = Int(round(scale * 100))
+        let cacheKey = "\(imageFilename)@\(maxPixelSize)@\(scaleTag)"
         if let cached = previewCache.object(forKey: cacheKey as NSString) {
             return cached
         }
@@ -187,7 +215,7 @@ public final class ImageStore {
             }
             let image = NSImage(
                 cgImage: cgImage,
-                size: NSSize(width: CGFloat(cgImage.width) / 2.0, height: CGFloat(cgImage.height) / 2.0)
+                size: NSSize(width: CGFloat(cgImage.width) / scale, height: CGFloat(cgImage.height) / scale)
             )
             let cost = cgImage.bytesPerRow * cgImage.height
             lock.withLock {
@@ -320,7 +348,8 @@ public final class ImageStore {
 
     /// Downsamples an external Finder image file strictly in memory for side-preview display
     /// without storing anything in ClipLite's resource library or caches.
-    public static func loadStandaloneCoverImage(at url: URL, maxPixelSize: Int = 720) -> NSImage? {
+    public static func loadStandaloneCoverImage(at url: URL, maxPixelSize: Int = 720, backingScale: CGFloat = 2.0) -> NSImage? {
+        let scale = max(1.0, backingScale)
         return autoreleasepool {
             guard let source = CGImageSourceCreateWithURL(url as CFURL, [
                 kCGImageSourceShouldCache: false
@@ -338,26 +367,31 @@ public final class ImageStore {
             }
             return NSImage(
                 cgImage: cgImage,
-                size: NSSize(width: CGFloat(cgImage.width) / 2.0, height: CGFloat(cgImage.height) / 2.0)
+                size: NSSize(width: CGFloat(cgImage.width) / scale, height: CGFloat(cgImage.height) / scale)
             )
         }
     }
 
     // MARK: - Private Helpers
 
-    private func createUprightFullCGImage(from source: CGImageSource, maxDimension: Int, orientation: Int) -> CGImage? {
-        if orientation == 1 {
+    private func createUprightFullCGImage(
+        from source: CGImageSource,
+        rawMaxDimension: Int,
+        targetMaxDimension: Int,
+        orientation: Int
+    ) -> CGImage? {
+        if orientation == 1 && rawMaxDimension <= targetMaxDimension {
             return CGImageSourceCreateImageAtIndex(source, 0, [
                 kCGImageSourceShouldCache: false
             ] as CFDictionary)
         }
-        // Applies EXIF orientation transform directly to pixel data so transcoded JPEG/PNG is upright.
+        // Applies EXIF orientation transform and/or hardware downsampling directly to pixel data.
         return CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: false,
             kCGImageSourceShouldCache: false,
-            kCGImageSourceThumbnailMaxPixelSize: maxDimension
+            kCGImageSourceThumbnailMaxPixelSize: targetMaxDimension
         ] as CFDictionary)
     }
 

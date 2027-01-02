@@ -16,10 +16,12 @@ public enum HistoryStoreError: Error {
 /// Lightweight SQLite-backed store keeping ONLY metadata and text in SQLite.
 /// Image binaries are never stored inline in SQLite.
 public final class HistoryStore {
+    public let databaseURL: URL
     private var db: OpaquePointer?
     private let queue = DispatchQueue(label: "dev.cliplite.historystore", qos: .userInitiated)
 
     public init(databaseURL: URL) throws {
+        self.databaseURL = databaseURL
         try FileManager.default.createDirectory(
             at: databaseURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -61,6 +63,7 @@ public final class HistoryStore {
             );
             CREATE INDEX IF NOT EXISTS idx_items_order ON items(is_pinned DESC, last_used_at DESC);
             CREATE INDEX IF NOT EXISTS idx_items_last_used ON items(last_used_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_items_kind_last_used ON items(kind, last_used_at DESC);
             CREATE INDEX IF NOT EXISTS idx_items_hash ON items(content_hash);
         """)
 
@@ -194,7 +197,11 @@ public final class HistoryStore {
                 clauses.append("kind = \(ClipItemKind.file.rawValue)")
             }
 
-            if !trimmed.isEmpty {
+            let searchTokens = trimmed
+                .split(whereSeparator: { $0.isWhitespace })
+                .prefix(6)
+                .map(String.init)
+            for _ in searchTokens {
                 clauses.append("(title LIKE ? ESCAPE '\\' OR text_content LIKE ? ESCAPE '\\')")
             }
 
@@ -220,18 +227,18 @@ public final class HistoryStore {
             }
             defer { sqlite3_finalize(stmt) }
 
-            if trimmed.isEmpty {
-                sqlite3_bind_int(stmt, 1, Int32(totalLimit))
-            } else {
-                let escaped = trimmed
+            var bindIndex: Int32 = 1
+            for token in searchTokens {
+                let escaped = token
                     .replacingOccurrences(of: "\\", with: "\\\\")
                     .replacingOccurrences(of: "%", with: "\\%")
                     .replacingOccurrences(of: "_", with: "\\_")
                 let pattern = "%\(escaped)%"
-                bindText(stmt, index: 1, value: pattern)
-                bindText(stmt, index: 2, value: pattern)
-                sqlite3_bind_int(stmt, 3, Int32(totalLimit))
+                bindText(stmt, index: bindIndex, value: pattern)
+                bindText(stmt, index: bindIndex + 1, value: pattern)
+                bindIndex += 2
             }
+            sqlite3_bind_int(stmt, bindIndex, Int32(totalLimit))
 
             var results: [ClipItem] = []
             while sqlite3_step(stmt) == SQLITE_ROW {
@@ -380,11 +387,18 @@ public final class HistoryStore {
                 }
                 return sqlite3_changes(db) > 0 ? media : []
             }
+            if result != nil {
+                reclaimDatabaseSpaceLocked()
+            }
             return result ?? []
         }
     }
 
     public func clearAll() -> [DeletedMediaRef] {
+        return clearAllWithStatus().deletedMedia
+    }
+
+    public func clearAllWithStatus() -> (succeeded: Bool, deletedMedia: [DeletedMediaRef]) {
         return queue.sync {
             let result: [DeletedMediaRef]? = withImmediateTransactionLocked {
                 var media: [DeletedMediaRef] = []
@@ -406,8 +420,31 @@ public final class HistoryStore {
                 }
                 return sqlite3_changes(db) > 0 ? media : []
             }
-            return result ?? []
+            if let deleted = result {
+                reclaimDatabaseSpaceLocked()
+                return (true, deleted)
+            }
+            return (false, [])
         }
+    }
+
+    /// Returns total on-disk bytes occupied by `history.sqlite` plus any active `-wal` / `-shm` sidecar files.
+    public func databaseDiskUsageBytes() -> Int64 {
+        let basePath = databaseURL.path
+        let candidatePaths = [basePath, basePath + "-wal", basePath + "-shm"]
+        var total: Int64 = 0
+        let fm = FileManager.default
+        for path in candidatePaths {
+            if let size = (try? fm.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value {
+                total += size
+            }
+        }
+        return total
+    }
+
+    private func reclaimDatabaseSpaceLocked() {
+        _ = try? execute("VACUUM;")
+        _ = try? execute("PRAGMA wal_checkpoint(TRUNCATE);")
     }
 
     public func pruneOverflow(maxUnpinned: Int) -> [DeletedMediaRef] {

@@ -10,6 +10,7 @@ public final class PreferencesWindowController: NSWindowController, NSTextFieldD
 
     // Section 1: General & Hotkey
     private let shortcutRecorder: ShortcutRecorderView
+    private let hotKeySubtitleLabel = NSTextField(labelWithString: "点击右侧输入框即可录制任意组合键")
     private let positionSegmented = NSSegmentedControl(
         labels: ["跟随光标", "屏幕居中", "菜单栏下"],
         trackingMode: .selectOne,
@@ -32,6 +33,8 @@ public final class PreferencesWindowController: NSWindowController, NSTextFieldD
     private let ramValueLabel = NSTextField(labelWithString: "--")
     private let countValueLabel = NSTextField(labelWithString: "--")
     private let diskValueLabel = NSTextField(labelWithString: "--")
+    private let statsQueue = DispatchQueue(label: "dev.cliplite.preferences.stats", qos: .utility)
+    private var statsGeneration: UInt64 = 0
 
     // Footer: Version & manual update check
     private let versionLabel = NSTextField(labelWithString: "")
@@ -40,12 +43,14 @@ public final class PreferencesWindowController: NSWindowController, NSTextFieldD
     private var isCheckingUpdate = false
     private var updateCheckGeneration: UInt64 = 0
 
+    public var isHotKeyConflictedProvider: (() -> Bool)?
     public var onHotKeyChanged: ((UInt32, UInt32) -> Bool)?
     public var onHotKeyCleared: (() -> Void)?
     public var onHotKeyRecordingChanged: ((Bool) -> Void)?
     public var onMenuBarIconVisibilityChanged: ((Bool) -> Void)?
     public var onBeforeDestructiveClear: (() -> Void)?
     public var onHistoryPruned: (() -> Void)?
+    public var onWindowClosed: (() -> Void)?
 
     private let contentWidth: CGFloat = 492
 
@@ -111,11 +116,13 @@ public final class PreferencesWindowController: NSWindowController, NSTextFieldD
 
     public func windowWillClose(_ notification: Notification) {
         shortcutRecorder.stopRecording()
+        statsGeneration &+= 1
         updateCheckGeneration &+= 1
         isCheckingUpdate = false
         checkUpdateButton?.isEnabled = true
         checkUpdateButton?.title = "检查更新"
         updateStatusLabel.stringValue = ""
+        onWindowClosed?()
     }
 
     private func resetUpdateStatusIfIdle() {
@@ -151,13 +158,17 @@ public final class PreferencesWindowController: NSWindowController, NSTextFieldD
 
         shortcutRecorder.onShortcutChanged = { [weak self] code, mods in
             guard let self else { return false }
+            let ok: Bool
             if let handler = self.onHotKeyChanged {
-                return handler(code, mods)
+                ok = handler(code, mods)
+            } else {
+                self.settings.hotKeyEnabled = true
+                self.settings.hotKeyCode = code
+                self.settings.hotKeyModifiers = mods
+                ok = true
             }
-            self.settings.hotKeyEnabled = true
-            self.settings.hotKeyCode = code
-            self.settings.hotKeyModifiers = mods
-            return true
+            self.syncHotKeyConflictState()
+            return ok
         }
 
         shortcutRecorder.onShortcutCleared = { [weak self] in
@@ -167,10 +178,15 @@ public final class PreferencesWindowController: NSWindowController, NSTextFieldD
             } else {
                 self.settings.hotKeyEnabled = false
             }
+            self.syncHotKeyConflictState()
         }
 
         shortcutRecorder.onRecordingStateChanged = { [weak self] isRecording in
-            self?.onHotKeyRecordingChanged?(isRecording)
+            guard let self else { return }
+            self.onHotKeyRecordingChanged?(isRecording)
+            if !isRecording {
+                self.syncHotKeyConflictState()
+            }
         }
 
         positionSegmented.target = self
@@ -217,7 +233,7 @@ public final class PreferencesWindowController: NSWindowController, NSTextFieldD
         let generalCard = makeCard(rows: [
             makeCardRow(
                 title: "呼出剪贴板",
-                subtitle: "点击右侧输入框即可录制任意组合键",
+                subtitleLabel: hotKeySubtitleLabel,
                 trailingView: shortcutRecorder
             ),
             makeCardRow(
@@ -304,7 +320,7 @@ public final class PreferencesWindowController: NSWindowController, NSTextFieldD
             makeVerticalHairline(),
             makeMetricTile(title: "历史记录条数", valueLabel: countValueLabel),
             makeVerticalHairline(),
-            makeMetricTile(title: "图片磁盘占用", valueLabel: diskValueLabel)
+            makeMetricTile(title: "数据磁盘占用", valueLabel: diskValueLabel)
         ])
         metricsRow.translatesAutoresizingMaskIntoConstraints = false
         metricsRow.orientation = .horizontal
@@ -591,10 +607,23 @@ public final class PreferencesWindowController: NSWindowController, NSTextFieldD
 
     // MARK: - State Sync
 
+    private func syncHotKeyConflictState() {
+        let conflicted = settings.hotKeyEnabled && (isHotKeyConflictedProvider?() == true)
+        shortcutRecorder.hasConflict = conflicted
+        if conflicted {
+            hotKeySubtitleLabel.stringValue = "当前快捷键已被其他应用占用，请点击右侧重新录制"
+            hotKeySubtitleLabel.textColor = .systemOrange
+        } else {
+            hotKeySubtitleLabel.stringValue = "点击右侧输入框即可录制任意组合键"
+            hotKeySubtitleLabel.textColor = .secondaryLabelColor
+        }
+    }
+
     private func syncFromSettings() {
         shortcutRecorder.keyCode = settings.hotKeyCode
         shortcutRecorder.modifiers = settings.hotKeyModifiers
         shortcutRecorder.hasShortcut = settings.hotKeyEnabled
+        syncHotKeyConflictState()
 
         if let idx = PopupPosition.allCases.firstIndex(of: settings.popupPosition) {
             positionSegmented.selectedSegment = idx
@@ -617,11 +646,21 @@ public final class PreferencesWindowController: NSWindowController, NSTextFieldD
     }
 
     private func refreshStats() {
-        let count = historyStore.totalCount()
-        let diskBytes = imageStore.diskUsageBytes()
         ramValueLabel.stringValue = MemoryMetrics.formattedFootprint()
-        countValueLabel.stringValue = "\(count) 条"
-        diskValueLabel.stringValue = ByteCountFormatter.string(fromByteCount: diskBytes, countStyle: .file)
+        countValueLabel.stringValue = "\(historyStore.totalCount()) 条"
+
+        statsGeneration &+= 1
+        let expectedGen = statsGeneration
+        let imageStore = self.imageStore
+        let historyStore = self.historyStore
+        statsQueue.async { [weak self] in
+            let totalDiskBytes = imageStore.diskUsageBytes() + historyStore.databaseDiskUsageBytes()
+            let formatted = ByteCountFormatter.string(fromByteCount: totalDiskBytes, countStyle: .file)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.statsGeneration == expectedGen else { return }
+                self.diskValueLabel.stringValue = formatted
+            }
+        }
     }
 
     // MARK: - Actions
@@ -749,9 +788,20 @@ public final class PreferencesWindowController: NSWindowController, NSTextFieldD
 
     private func performClear(includePinned: Bool) {
         onBeforeDestructiveClear?()
-        let deleted = includePinned ? historyStore.clearAll() : historyStore.clearUnpinned()
-        for media in deleted {
-            imageStore.deleteFiles(imageFilename: media.imageFilename, thumbnailFilename: media.thumbnailFilename)
+        if includePinned {
+            let result = historyStore.clearAllWithStatus()
+            if result.succeeded {
+                imageStore.deleteAllFiles()
+            } else {
+                for media in result.deletedMedia {
+                    imageStore.deleteFiles(imageFilename: media.imageFilename, thumbnailFilename: media.thumbnailFilename)
+                }
+            }
+        } else {
+            let deleted = historyStore.clearUnpinned()
+            for media in deleted {
+                imageStore.deleteFiles(imageFilename: media.imageFilename, thumbnailFilename: media.thumbnailFilename)
+            }
         }
         imageStore.purgeTransientCaches(purgeThumbnailsImmediately: true)
         refreshStats()
