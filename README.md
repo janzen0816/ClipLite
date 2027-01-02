@@ -2,7 +2,7 @@
   <img src="docs/icon.png" width="128" height="128" alt="ClipLite icon" />
   <h1>ClipLite</h1>
   <p><strong>轻量级原生 macOS 剪贴板历史管理工具</strong></p>
-  <p>基于纯 Swift + AppKit + SQLite + ImageIO 编写，零第三方依赖，专为解决高频截图预览时的内存膨胀问题而设计。</p>
+  <p>基于纯 Swift + AppKit + SQLite + ImageIO 编写，零第三方依赖，专为解决传统剪贴板管理工具内存膨胀问题而设计。</p>
   <p>
     <a href="https://github.com/janzen0816/ClipLite/releases/latest">
       <img src="https://img.shields.io/github/v/release/janzen0816/ClipLite?label=Release&color=0A84FF" alt="Release" />
